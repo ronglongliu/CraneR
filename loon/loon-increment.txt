@@ -1,0 +1,23 @@
+# CraneR Loon 配置增量片段（合并进现有配置，不要整表覆盖）
+# 前提：已有日本策略/美国策略/香港策略/台湾策略/韩国策略/新国策略/全球手动
+
+[Proxy Group]
+CR-OUT = select,日本策略,美国策略,香港策略,台湾策略,韩国策略,新国策略,全球手动,DIRECT
+# 按已有订阅规则名逐个建，成员同上，例如：
+CR-Google = select,日本策略,美国策略,香港策略,台湾策略,韩国策略,新国策略,全球手动,DIRECT
+CR-OpenAI = select,日本策略,美国策略,香港策略,台湾策略,韩国策略,新国策略,全球手动,DIRECT
+CR-TikTok = select,日本策略,美国策略,香港策略,台湾策略,韩国策略,新国策略,全球手动,DIRECT
+# ... 其余 CR-<规则名> 同理，清单见 README 代号表
+
+[Rule]
+DOMAIN,cr-switch.loon,DIRECT
+
+[Script]
+request if ${url} ~= /^https:\/\/cr-switch\.loon\//i then script("CR-Bridge.js") with tag="CR-Bridge", timeout=5
+
+[Mitm]
+hostname = cr-switch.loon
+
+# 远程规则改指向：把对应订阅规则的 policy 改为 CR-<规则名>
+# 例如 Google 规则 policy=CR-Google，OpenAI 规则 policy=CR-OpenAI
+# CR-Bridge.js 文件放 Loon iCloud 脚本目录 Documents/Scripts/
