@@ -240,55 +240,262 @@ static void crSwitchOnly(NSString *label,NSString *why){
  });
 }
 static void crGate(NSString *app,NSString *cid,void (^launch)(void));
-// 0.5.0: unbound containers auto-bind to CR-OUT's current region, then go
-// through the same bound gate. Failure is fail-closed (alert, no launch).
-static void crAutoBind(NSString *app,NSString *cid,void (^launch)(void)){
+static void crGateSwitch(NSString *app,NSString *cid,NSString *label,NSString *fbSetting,NSDictionary *fbGroups,void (^launch)(void));
+static BOOL crHook(Class cls,SEL sel,BOOL isClass,const char *ret,const char *args,IMP hook,IMP *origOut);
+
+// ---- 0.6.1: exit fallback (任务中心清理后回退) ----
+// Setting (Preferences, default off): off / prev / a..h.
+//  prev = each CR-* group the launch switch touched returns to ITS OWN
+//         pre-switch selection (该规则组的默认状态), snapshotted via the
+//         bridge ?plan= query before switching; not a unified CR-OUT value.
+//  a..h = every touched group falls back to that one region.
+// Trigger: the watched app's process exits AND the app switcher was
+// visible at exit or within the previous 5s (or an SBApplication kill
+// call for it was seen in that window). Backgrounding/lock/home keep the
+// process alive, so they never trigger. A jetsam/system reclaim while the
+// switcher is closed does not trigger. Residual ambiguity: a crash or
+// jetsam exactly while the switcher is open looks identical to a user
+// swipe-kill from SpringBoard's side; that case also falls back (logged).
+static NSMutableDictionary *crWatch; // app -> {cid,label,setting,groups,seenRunning,start}
+static BOOL crSwitcherVisible;
+static uint64_t crSwitcherLastTime;
+static NSMutableDictionary *crKillSeen; // app -> @{t,reason}
+static BOOL crPolling;
+static BOOL crAppRunning(NSString *app,BOOL *known){
+ *known=NO;
+ @try{
+  Class ctrl=objc_lookUpClass("SBApplicationController");
+  if(!ctrl||![ctrl respondsToSelector:sel_registerName("sharedInstance")])return NO;
+  id instance=crCall0((id)ctrl,sel_registerName("sharedInstance"));
+  SEL sel=sel_registerName("applicationWithBundleIdentifier:");
+  if(!instance||![instance respondsToSelector:sel])return NO;
+  id sbApp=crCall1(instance,sel,app);
+  if(!sbApp){*known=YES;return NO;}
+  SEL psSel=sel_registerName("processState");
+  if([sbApp respondsToSelector:psSel]){
+   id state=crCall0(sbApp,psSel);
+   if(state&&[state respondsToSelector:sel_registerName("isRunning")]){
+    *known=YES;
+    return ((BOOL (*)(id,SEL))objc_msgSend)(state,sel_registerName("isRunning"));
+   }
+   if(state&&[state respondsToSelector:sel_registerName("pid")]){
+    *known=YES;
+    return ((int (*)(id,SEL))objc_msgSend)(state,sel_registerName("pid"))>0;
+   }
+  }
+  if([sbApp respondsToSelector:sel_registerName("pid")]){
+   *known=YES;
+   return ((int (*)(id,SEL))objc_msgSend)(sbApp,sel_registerName("pid"))>0;
+  }
+ }@catch(NSException *e){}
+ return NO;
+}
+static void crFallbackSwitch(NSString *app,NSDictionary *watch,int attempt){
+ NSString *setting=watch[@"setting"];
+ NSDictionary *groups=watch[@"groups"];
+ NSString *query=nil;
+ if([setting isEqual:@"prev"]){
+  if(![groups isKindOfClass:NSDictionary.class]||!groups.count){
+   crLog(@"回退跳过 app=%@：无启动前各组快照",app);return;
+  }
+  // Restore touched groups to the defaults table set in plugin
+  // settings (bridge persistentStore), each group its own default.
+  NSString *list=[[groups allKeys] componentsJoinedByString:@","];
+  query=[NSString stringWithFormat:@"defaults=1&groups=%@",
+   [list stringByAddingPercentEncodingWithAllowedCharacters:NSCharacterSet.URLQueryAllowedCharacterSet]];
+ }else{
+  // Fixed region: restore every touched group to that region; without a
+  // group list, fall back to switching CR-OUT only via the plain label.
+  if([groups isKindOfClass:NSDictionary.class]&&groups.count){
+   NSMutableDictionary *plan=[NSMutableDictionary dictionary];
+   for(NSString *g in groups)plan[g]=setting;
+   NSData *data=[NSJSONSerialization dataWithJSONObject:plan options:0 error:nil];
+   NSString *json=[[NSString alloc]initWithData:data encoding:NSUTF8StringEncoding];
+   query=[NSString stringWithFormat:@"restore=%@&region=1",
+    [json stringByAddingPercentEncodingWithAllowedCharacters:NSCharacterSet.URLQueryAllowedCharacterSet]];
+  }else query=[NSString stringWithFormat:@"route=%@",setting];
+ }
+ if(crSwitching){
+  if(attempt<5){dispatch_after(dispatch_time(DISPATCH_TIME_NOW,(int64_t)(2*NSEC_PER_SEC)),dispatch_get_main_queue(),^{crFallbackSwitch(app,watch,attempt+1);});}
+  else crLog(@"回退放弃 app=%@：切换通道持续占用",app);
+  return;
+ }
+ crSwitching=YES;
+ NSUInteger gen=++crGateGen;
+ dispatch_after(dispatch_time(DISPATCH_TIME_NOW,(int64_t)(4.5*NSEC_PER_SEC)),dispatch_get_main_queue(),^{
+  if(crSwitching&&gen==crGateGen){crSwitching=NO;crGateGen++;crLog(@"回退看门狗超时 app=%@",app);crDrainPending();}
+ });
+ crLog(@"退出回退 app=%@ setting=%@ groups=%@",app,setting,groups?:@{});
+ crBridge(query,nil,^(NSDictionary *json,NSError *err,NSInteger status){
+  if(gen!=crGateGen)return;
+  crSwitching=NO;crGateGen++;
+  if(json){crLastRoute=nil;crLog(@"退出回退成功 app=%@ selected=%@",app,json[@"selected"]?:@"-");}
+  else crLog(@"退出回退失败 app=%@ err=%@ status=%ld（仅日志，不弹窗）",app,err.localizedDescription?:@"-",(long)status);
+  crDrainPending();
+ });
+}
+static void crPollWatch(void){
+ if(!crWatch.count){crPolling=NO;return;}
+ uint64_t now=crTime();
+ for(NSString *app in [crWatch allKeys]){
+  NSMutableDictionary *watch=crWatch[app];
+  BOOL known=NO;BOOL running=crAppRunning(app,&known);
+  if(!known){
+   if(now-[watch[@"start"] unsignedLongLongValue]>120000000000ull){
+    crLog(@"回退监听放弃 app=%@：无法查询进程状态",app);[crWatch removeObjectForKey:app];
+   }
+   continue;
+  }
+  if(running){watch[@"seenRunning"]=@YES;continue;}
+  uint64_t age=now-[watch[@"start"] unsignedLongLongValue];
+  if(![watch[@"seenRunning"] boolValue]&&age<30000000000ull)continue; // still launching
+  [crWatch removeObjectForKey:app];
+  BOOL switcherRecent=crSwitcherVisible||(crSwitcherLastTime&&now-crSwitcherLastTime<5000000000ull);
+  NSDictionary *kill=crKillSeen[app];
+  BOOL killRecent=kill&&(now-[kill[@"t"] unsignedLongLongValue]<5000000000ull);
+  if(switcherRecent||killRecent){
+   crLog(@"检测到任务中心清理 app=%@ switcher=%d kill=%@ reason=%@",app,switcherRecent,kill?@"yes":@"no",kill[@"reason"]?:@"-");
+   crFallbackSwitch(app,watch,0);
+  }else{
+   crLog(@"进程退出但非任务中心清理（系统回收/崩溃），不回退 app=%@",app);
+  }
+ }
+ if(crWatch.count)dispatch_after(dispatch_time(DISPATCH_TIME_NOW,(int64_t)(1*NSEC_PER_SEC)),dispatch_get_main_queue(),^{crPollWatch();});
+ else crPolling=NO;
+}
+static void crRegisterWatch(NSString *app,NSString *cid,NSString *label,NSString *setting,NSDictionary *groups){
+ if(!crWatch)crWatch=[NSMutableDictionary dictionary];
+ crWatch[app]=[NSMutableDictionary dictionaryWithDictionary:
+  @{@"cid":cid?:@"",@"label":label?:@"",@"setting":setting,
+    @"groups":groups?:@{},@"seenRunning":@NO,@"start":@(crTime())}];
+ crLog(@"回退监听登记 app=%@ cid=%@ label=%@ setting=%@ groups=%lu",app,cid,label,setting,(unsigned long)[groups count]);
+ if(!crPolling){crPolling=YES;dispatch_after(dispatch_time(DISPATCH_TIME_NOW,(int64_t)(1*NSEC_PER_SEC)),dispatch_get_main_queue(),^{crPollWatch();});}
+}
+// Switcher visibility + SBApplication kill calls (diagnostic + trigger aid).
+typedef void (*CRViewAppear)(id,SEL,BOOL);
+static CRViewAppear crOrigSwitcherWillAppear,crOrigSwitcherDidDisappear;
+static void crSwitcherWillAppear(id self,SEL cmd,BOOL animated){
+ crSwitcherVisible=YES;crSwitcherLastTime=crTime();
+ if(crOrigSwitcherWillAppear)crOrigSwitcherWillAppear(self,cmd,animated);
+}
+static void crSwitcherDidDisappear(id self,SEL cmd,BOOL animated){
+ crSwitcherVisible=NO;crSwitcherLastTime=crTime();
+ if(crOrigSwitcherDidDisappear)crOrigSwitcherDidDisappear(self,cmd,animated);
+}
+typedef void (*CRKill)(id,SEL,long long,BOOL,id);
+static CRKill crOrigKill;
+static void crKillHook(id self,SEL cmd,long long reason,BOOL report,id desc){
+ @try{
+  SEL bid=sel_registerName("bundleIdentifier");
+  if([self respondsToSelector:bid]){
+   id app=crCall0(self,bid);
+   if(crApp(app)){
+    if(!crKillSeen)crKillSeen=[NSMutableDictionary dictionary];
+    crKillSeen[app]=@{@"t":@(crTime()),@"reason":@(reason)};
+    crLog(@"SBApplication kill app=%@ reason=%lld report=%d switcher=%d",app,reason,report,crSwitcherVisible);
+   }
+  }
+ }@catch(NSException *e){}
+ if(crOrigKill)crOrigKill(self,cmd,reason,report,desc);
+}
+static BOOL crBoundFallback;
+static void crBindFallback(void){
+ if(crBoundFallback)return;
+ BOOL any=NO;
+ for(NSString *name in @[@"SBFluidSwitcherViewController",@"SBAppSwitcherViewController",@"SBFluidSwitcherWindowSceneViewController"]){
+  Class cls=objc_lookUpClass(name.UTF8String);
+  if(!cls)continue;
+  IMP orig=NULL;
+  if(!crOrigSwitcherWillAppear&&crHook(cls,@selector(viewWillAppear:),NO,"v","B",(IMP)crSwitcherWillAppear,&orig)){
+   crOrigSwitcherWillAppear=(CRViewAppear)orig;any=YES;crLog(@"回退监听：任务中心 %@ viewWillAppear 已绑定",name);
+  }
+  orig=NULL;
+  if(!crOrigSwitcherDidDisappear&&crHook(cls,@selector(viewDidDisappear:),NO,"v","B",(IMP)crSwitcherDidDisappear,&orig)){
+   crOrigSwitcherDidDisappear=(CRViewAppear)orig;any=YES;
+  }
+  if(crOrigSwitcherWillAppear)break;
+ }
+ Class sbApp=objc_lookUpClass("SBApplication");
+ if(sbApp){
+  for(NSString *selName in @[@"killWithReason:andReport:withDescription:",@"_terminateWithReason:andReport:withDescription:"]){
+   IMP orig=NULL;
+   if(crHook(sbApp,sel_registerName(selName.UTF8String),NO,"v","qB@",(IMP)crKillHook,&orig)){
+    crOrigKill=(CRKill)orig;any=YES;crLog(@"回退监听：SBApplication %@ 已绑定",selName);break;
+   }
+  }
+ }
+ crBoundFallback=any;
+ crLog(@"feature exit-fallback %@ switcher=%d kill=%d",any?@"已绑定":@"降级（无任务中心/kill 入口）",
+  crOrigSwitcherWillAppear!=NULL,crOrigKill!=NULL);
+}
+
+// 0.6.1: unbound containers follow each rule group's OWN default state
+// (bridge-maintained defaults table, ?defaults=1), not CR-OUT's current
+// selection and no unified letter is written as a binding. The bridge
+// restores every CR-* group to its recorded default (first call records
+// the current selections as the defaults). Failure is fail-closed.
+static void crFollowDefaults(NSString *app,NSString *cid,void (^launch)(void)){
  if(crSwitching){crLog(@"切换进行中，拦截重复点击");crAlert(@"正在切换线路，请稍候再点。");return;}
  crSwitching=YES;
  NSUInteger gen=++crGateGen;
  dispatch_after(dispatch_time(DISPATCH_TIME_NOW,(int64_t)(4.5*NSEC_PER_SEC)),dispatch_get_main_queue(),^{
   if(crSwitching&&gen==crGateGen){
    crSwitching=NO;crGateGen++;
-   crLog(@"默认线路查询看门狗超时，复位闸门，阻止启动");
-   crAlert(@"查询当前默认线路超时，未绑定容器未启动。请确认 Loon 正在运行后重试，或在设置里手动绑定线路。");
+   crLog(@"各组默认恢复看门狗超时，复位闸门，阻止启动");
+   crAlert(@"恢复各规则组默认状态超时，未绑定容器未启动。请确认 Loon 正在运行后重试，或在设置里手动绑定线路。");
    crDrainPending();
   }
  });
- crLog(@"未绑定容器查询当前默认线路 app=%@ cid=%@",app,cid);
- crBridge(@"current=1",nil,^(NSDictionary *json,NSError *err,NSInteger status){
+ crLog(@"未绑定容器跟随各规则组默认状态 app=%@ cid=%@",app,cid);
+ crBridge(@"defaults=1",nil,^(NSDictionary *json,NSError *err,NSInteger status){
   if(gen!=crGateGen)return;
   crSwitching=NO;crGateGen++;
-  NSString *letter=nil,*selected=nil;
-  id cur=json[@"current"];
-  if([cur isKindOfClass:NSString.class]&&[cur length]==1){
-   unichar c=[cur characterAtIndex:0];
-   if(c>='a'&&c<='h')letter=cur;
-  }
-  if([json[@"selected"] isKindOfClass:NSString.class])selected=json[@"selected"];
-  if(!letter){
-   crLog(@"默认线路查询失败 err=%@ status=%ld，阻止启动",err.localizedDescription?:@"-",(long)status);
-   crAlert(@"无法获取当前默认线路（CR-OUT），未绑定容器未启动。请确认 Loon 正在运行且 CR-Bridge 脚本已更新，或在设置里手动绑定线路。");
+  if(!json){
+   crLog(@"各组默认恢复失败 err=%@ status=%ld，阻止启动",err.localizedDescription?:@"-",(long)status);
+   crAlert(@"无法恢复各规则组默认状态，未绑定容器未启动。请确认 Loon 正在运行且 CR-Bridge 脚本已更新，或在设置里手动绑定线路。");
    crDrainPending();return;
   }
-  if(crWrite(app,cid,nil,letter)){
-   crLog(@"未绑定容器自动绑定 %@（跟随当前状态）selected=%@",letter,selected?:@"-");
-  }else{
-   NSString *now=nil;CRState st=crLookup(app,cid,&now);
-   if(st!=CRPaired||!now){
-    crLog(@"自动绑定写入失败 app=%@ cid=%@ letter=%@，阻止启动",app,cid,letter);
-    crAlert([NSString stringWithFormat:@"自动绑定线路 %@ 写入失败，未启动容器。请到设置里手动绑定。",letter]);
-    crDrainPending();return;
-   }
-   crLog(@"自动绑定时容器已有绑定 %@，按已有绑定走闸门",now);
-  }
-  crGate(app,cid,launch);
+  crLog(@"未绑定容器已跟随各组默认 groups=%@",json[@"groups"]?:@{});
+  crLastRoute=nil;
+  dispatch_after(dispatch_time(DISPATCH_TIME_NOW,(int64_t)(0.35*NSEC_PER_SEC)),dispatch_get_main_queue(),^{launch();});
+  crDrainPending();
  });
 }
 static void crGate(NSString *app,NSString *cid,void (^launch)(void)){
  NSString *label=nil;CRState state=crLookup(app,cid,&label);
  crLog(@"点击容器 app=%@ cid=%@ 绑定状态=%d label=%@",app,cid,(int)state,label?:@"-");
- if(state==CRUnset){crAutoBind(app,cid,launch);return;}
+ if(state==CRUnset){crFollowDefaults(app,cid,launch);return;}
  if(state!=CRPaired||!label){crLog(@"绑定不可读，阻止启动");crAlert(@"容器线路绑定不可读，未启动容器。");return;}
+ if(crSwitching){crLog(@"切换进行中，拦截重复点击");crAlert(@"正在切换线路，请稍候再点。");return;}
+ NSString *fbSetting=crFallbackSetting();
+ if(![fbSetting isEqual:@"off"]){
+  // Snapshot each touched group's own pre-switch selection first; the
+  // snapshot is that group's default to restore on exit-fallback.
+  crSwitching=YES;
+  NSUInteger gen0=++crGateGen;
+  dispatch_after(dispatch_time(DISPATCH_TIME_NOW,(int64_t)(4.5*NSEC_PER_SEC)),dispatch_get_main_queue(),^{
+   if(crSwitching&&gen0==crGateGen){
+    crSwitching=NO;crGateGen++;
+    crLog(@"回退快照看门狗超时，复位闸门，阻止启动");
+    crAlert(@"线路切换超时，未启动容器。");
+    crDrainPending();
+   }
+  });
+  NSString *pq=[NSString stringWithFormat:@"plan=%@",
+   [label stringByAddingPercentEncodingWithAllowedCharacters:NSCharacterSet.URLQueryAllowedCharacterSet]];
+  crBridge(pq,label,^(NSDictionary *json,NSError *err,NSInteger status){
+   if(gen0!=crGateGen)return;
+   crSwitching=NO;crGateGen++;
+   NSDictionary *groups=[json[@"groups"] isKindOfClass:NSDictionary.class]?json[@"groups"]:nil;
+   if(groups)crLog(@"回退快照（各组默认）label=%@ groups=%@",label,groups);
+   else crLog(@"回退快照失败 label=%@ err=%@ status=%ld，继续切换（退出时可能无法回退）",label,err.localizedDescription?:@"-",(long)status);
+   crGateSwitch(app,cid,label,fbSetting,groups,launch);
+  });
+  return;
+ }
+ crGateSwitch(app,cid,label,fbSetting,nil,launch);
+}
+static void crGateSwitch(NSString *app,NSString *cid,NSString *label,NSString *fbSetting,NSDictionary *fbGroups,void (^launch)(void)){
  if(crSwitching){crLog(@"切换进行中，拦截重复点击");crAlert(@"正在切换线路，请稍候再点。");return;}
  crSwitching=YES;
  NSUInteger gen=++crGateGen;
@@ -310,6 +517,7 @@ static void crGate(NSString *app,NSString *cid,void (^launch)(void)){
   crLog(@"桥接结果 ok=%d err=%@ status=%ld，%@",ok,err.localizedDescription?:@"-",(long)status,ok?@"放行启动":@"阻止启动");
   if(ok){
    crLastRoute=[label copy];crLastRouteTime=crTime();crPendingRoute=nil;
+   if(![fbSetting isEqual:@"off"])crRegisterWatch(app,cid,label,fbSetting,fbGroups);
    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,(int64_t)(0.35*NSEC_PER_SEC)),dispatch_get_main_queue(),^{launch();});
   }else crAlert([NSString stringWithFormat:@"线路 %@ 切换未确认（Loon 未响应或回执不符），未启动容器。",label]);
   crDrainPending();
@@ -657,6 +865,7 @@ static BOOL crHook(Class cls,SEL sel,BOOL isClass,const char *ret,const char *ar
 #ifndef CR_LAB
 static void crMenuBind(void){
  if(!NSThread.isMainThread)return;
+ crBindFallback();
  if(crBoundSettings&&crBoundBadge&&crBoundAction&&crBoundAlert&&crBoundField&&crBoundCreate&&crBoundNet)return;
  Class badge=objc_lookUpClass("CRBadgeAction"),mgr=objc_lookUpClass("CraneManager");
  const struct mach_header *sb=crFindImage("/CraneSB.dylib");
@@ -773,7 +982,7 @@ static void crMenuImage(const struct mach_header *h,intptr_t slide){
 }
 __attribute__((constructor)) static void crMenuStart(void){@autoreleasepool{
  if(![NSBundle.mainBundle.bundleIdentifier isEqual:@"com.apple.springboard"])return;
- crLog(@"ZZCraneRuleMenu dylib 已加载 0.6.0");
+ crLog(@"ZZCraneRuleMenu dylib 已加载 0.6.1");
  _dyld_register_func_for_add_image(crMenuImage);
  dispatch_async(dispatch_get_main_queue(),^{crMenuBind();});
  // CraneSB/libcrane may load after us; image-add covers most cases, these
