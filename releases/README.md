@@ -5,3 +5,7 @@
 
 0.6.0 去掉 Crane 本体版本锁定，原理与边界见 docs/VERSION-AGNOSTIC.md。
 装 deb 前先更新 Loon 脚本目录里的 CR-Bridge.js（未绑定自动补绑依赖 ?current=1）。
+
+## 0.6.1
+
+- CraneRoute-0.6.1-rootless.deb / CraneRoute-0.6.1-roothide.deb：退出回退设置项、各组默认表逐组设置、未绑定跟随各组默认。装前先更新 CR-Bridge.js。
