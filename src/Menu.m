@@ -7,9 +7,22 @@
 #include <time.h>
 #include <stdarg.h>
 #include <stdio.h>
-// 0.4.6: async append-only file log. Enqueue only; file IO runs on a
-// serial background queue so a slow/full log can never stall SpringBoard
-// main thread (share sheet / menu presentation). Size-capped.
+// 0.6.0: Crane version binding removed. Design (see docs/VERSION-AGNOSTIC.md):
+//  - No image UUID is a gate any more. The known 1.3.18-2 UUIDs only enable
+//    an exact caller-PC / block-capture fast path; every feature also has a
+//    version-agnostic feature path and degrades independently on mismatch.
+//  - Feature discrimination, strongest first: Crane's own classes
+//    (CRBadgeAction) and official libCrane API (CraneManager settings /
+//    containerIdentifiers / active+setActive / createNewContainer /
+//    CraneManagerObserver); then "caller PC and/or block invoke lies inside
+//    the CraneSB image" (image range from dyld, no offsets); then argument
+//    and block-capture semantics validated against the official API
+//    (identifier is a container of that app). System menus/alerts fail all
+//    of these and pass through untouched.
+//  - Observer + setActive hooks are a post-hoc safety net (补切) for launch
+//    paths the gate did not wrap; they cannot veto a launch, so the gate
+//    remains the only fail-closed path.
+// Async append-only file log (0.4.6): enqueue only, IO on a serial queue.
 static dispatch_queue_t crLogQueue(void){
  static dispatch_queue_t q;static dispatch_once_t once;
  dispatch_once(&once,^{q=dispatch_queue_create("com.minis.craneroute.log",DISPATCH_QUEUE_SERIAL);});
@@ -36,11 +49,6 @@ static void crLog(NSString *format,...){
  }@catch(NSException *e){}
 }
 
-// These call sites belong to Crane 1.3.18-2 only. Leave the native handlers intact.
-static uintptr_t crSBBase, crCapturePC, crActionPC, crBadgePC;
-static NSString *crMenuApp;
-static NSSet<NSString *> *crMenuIDs;
-static uint64_t crSeenTime;
 static uint64_t crTime(void){return clock_gettime_nsec_np(CLOCK_UPTIME_RAW);}
 static inline __attribute__((always_inline)) uintptr_t crCaller(void){
  void *p=__builtin_return_address(0);
@@ -49,36 +57,112 @@ static inline __attribute__((always_inline)) uintptr_t crCaller(void){
 #endif
  return (uintptr_t)p;
 }
-static NSString *crRowCID(NSString *cid,NSString *explicitApp){
- if(!NSThread.isMainThread||!crMenuApp||crTime()-crSeenTime>1000000000ull)return nil;
+// CraneSB image range + optional exact fast-path PCs (known UUID only).
+static uintptr_t crSBBase,crSBEnd;
+static uintptr_t crCapturePC,crActionPC,crBadgePC,crPickerPC,crPickerBlockPC;
+static uintptr_t crAddFieldPC,crCreateActionPC,crCreateBlockPC;
+static BOOL crExactMode;
+static id crMgr; // CraneManager sharedManager, via official API
+static NSString *crMenuApp;
+static NSSet<NSString *> *crMenuIDs;
+static uint64_t crSeenTime;
+static BOOL crFromCrane(uintptr_t pc){return crInRange(pc,crSBBase,crSBEnd);}
+// Typed objc_msgSend casts for dynamic libCrane calls (ARC-safe, unlike
+// performSelector with unknown selectors).
+static id crCall0(id obj,SEL sel){return ((id (*)(id,SEL))objc_msgSend)(obj,sel);}
+static id crCall1(id obj,SEL sel,id arg){return ((id (*)(id,SEL,id))objc_msgSend)(obj,sel,arg);}
+
+// Container membership, verified through the official libCrane API
+// (containerIdentifiersOfApplicationWithIdentifier:), falling back to the
+// applicationSettings dictionary shape. Cached 2s per app (menu builds
+// query once per row). Returns nil when membership cannot be verified;
+// feature paths then refuse to wrap rather than guess.
+static NSMutableDictionary *crMemberCache;
+static NSSet *crIDsFromSettings(id result){
+ if(![result isKindOfClass:NSDictionary.class])return nil;
+ id containers=((NSDictionary *)result)[@"Containers"];
+ if(![containers isKindOfClass:NSArray.class]||[containers count]>256)return nil;
+ NSMutableSet *ids=[NSMutableSet set];
+ for(id item in containers){
+  NSString *cid=nil;
+  if([item isKindOfClass:NSDictionary.class])cid=crCID(item[@"identifier"]);
+  else cid=crCID(item);
+  if(cid)[ids addObject:cid];
+ }
+ return ids.count?ids:nil;
+}
+typedef id (*CRSettingsGetter)(id,SEL,id);
+static CRSettingsGetter crOrigSettings;
+static NSSet *crContainerIDs(NSString *app){
+ if(!crApp(app))return nil;
+ if(crMenuApp&&[app isEqual:crMenuApp]&&crMenuIDs&&crTime()-crSeenTime<2000000000ull)return crMenuIDs;
+ if(!crMemberCache)crMemberCache=[NSMutableDictionary dictionary];
+ NSDictionary *hit=crMemberCache[app];
+ if(hit&&crTime()-[hit[@"t"] unsignedLongLongValue]<2000000000ull)return hit[@"ids"];
+ NSSet *ids=nil;
+ @try{
+  SEL sel=sel_registerName("containerIdentifiersOfApplicationWithIdentifier:");
+  if(crMgr&&[crMgr respondsToSelector:sel]){
+   id list=crCall1(crMgr,sel,app);
+   if([list isKindOfClass:NSArray.class]&&[list count]<=256){
+    NSMutableSet *s=[NSMutableSet set];
+    for(id item in list){NSString *cid=crCID(item);if(cid)[s addObject:cid];}
+    if(s.count)ids=s;
+   }
+  }
+  if(!ids&&crMgr&&crOrigSettings)ids=crIDsFromSettings(crOrigSettings(crMgr,sel_registerName("applicationSettingsForApplicationWithIdentifier:"),app));
+ }@catch(NSException *e){ids=nil;}
+ if(ids)crMemberCache[app]=@{@"ids":ids,@"t":@(crTime())};
+ return ids;
+}
+static BOOL crIsContainer(NSString *app,NSString *cid){
  NSString *canonical=crCID(cid);
- if(!canonical||![crMenuIDs containsObject:canonical]||(explicitApp&&![explicitApp isEqual:crMenuApp]))return nil;
- return canonical;
+ if(!crApp(app)||!canonical)return NO;
+ NSSet *ids=crContainerIDs(app);
+ if(!ids){
+  if(![canonical isEqual:@"DEFAULT"]||!crMgr)return NO;
+  @try{
+   SEL sel=sel_registerName("isApplicationSupportedByCrane:");
+   return [crMgr respondsToSelector:sel]&&((BOOL (*)(id,SEL,id))objc_msgSend)(crMgr,sel,app);
+  }@catch(NSException *e){return NO;}
+ }
+ if([ids containsObject:canonical])return YES;
+ // DEFAULT is a container of every supported app even when the official
+ // list only enumerates non-default containers.
+ return [canonical isEqual:@"DEFAULT"]&&ids.count>0;
+}
+static NSString *crRowCID(NSString *cid,NSString *explicitApp){
+ if(!NSThread.isMainThread)return nil;
+ NSString *canonical=crCID(cid);
+ if(!canonical)return nil;
+ if(explicitApp){
+  if(!crApp(explicitApp))return nil;
+  if(crIsContainer(explicitApp,canonical))return canonical;
+  // Exact-mode fallback: fresh menu context from the settings call that
+  // built this very menu (0.5.0 behaviour), no membership API needed.
+  if(crExactMode&&crMenuApp&&[explicitApp isEqual:crMenuApp]&&crTime()-crSeenTime<1000000000ull&&[crMenuIDs containsObject:canonical])return canonical;
+  return nil;
+ }
+ if(!crMenuApp||crTime()-crSeenTime>1000000000ull)return nil;
+ return [crMenuIDs containsObject:canonical]?canonical:nil;
 }
 static NSString *crRowTitle(NSString *title,NSString *cid,NSString *explicitApp){
  NSString *canonical=crRowCID(cid,explicitApp);
- return canonical?crMenuText(title,crMenuApp,canonical):title;
+ NSString *app=explicitApp?:crMenuApp;
+ return canonical?crMenuText(title,app,canonical):title;
 }
-// 0.4.0: gate the native container handler behind a Loon bridge switch.
-// Bound containers switch CR-OUT via https://cr-switch.loon/ first and
-// only launch after a verified receipt; any failure shows an alert and
-// does not launch.
-// 0.5.0: unbound containers (DEFAULT included) no longer launch directly.
-// They first query ?current=1 for the region letter CR-OUT currently
-// selects, persist it as their binding (follow the current default
-// state), then go through the same bound gate. Query/write failure is
-// fail-closed like every other gate failure: alert, no launch. Rationale:
-// launching unbound would silently run on whatever CR-OUT happens to be
-// and leave the container unbound forever, so the next launch could land
-// on a different region with no record; blocking keeps the invariant
-// "a container only starts on a confirmed, recorded route".
+
+// ---- Loon bridge switch + launch gate (0.4.0/0.5.0 semantics unchanged) ----
 static BOOL crSwitching;
 static NSUInteger crGateGen;
 static UIWindow *crAlertWindow;
+static NSString *crLastRoute;       // last label confirmed switched
+static uint64_t crLastRouteTime;
+static NSString *crPendingRoute;    // observer/setActive 补切 waiting on gate
 static void crAlert(NSString *message){
  dispatch_async(dispatch_get_main_queue(),^{
   @try{
-   if(crAlertWindow)return; // one at a time; never stack on system UI
+   if(crAlertWindow)return;
    UIWindow *window=[[UIWindow alloc]initWithFrame:UIScreen.mainScreen.bounds];
    window.windowLevel=UIWindowLevelAlert+1;
    window.backgroundColor=UIColor.clearColor;
@@ -91,17 +175,73 @@ static void crAlert(NSString *message){
     crAlertWindow.hidden=YES;crAlertWindow=nil;
    }]];
    [vc presentViewController:a animated:YES completion:nil];
-   // Safety: never leave an invisible alert window capturing touches.
    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,(int64_t)(30*NSEC_PER_SEC)),dispatch_get_main_queue(),^{
     if(crAlertWindow==window){window.hidden=YES;crAlertWindow=nil;}
    });
   }@catch(NSException *e){crAlertWindow=nil;}
  });
 }
+// One bridge request. completion runs on the main queue exactly once
+// (watchdog in the caller covers a lost completion for the gate path).
+static void crBridge(NSString *query,NSString *routeHeader,void (^completion)(NSDictionary *json,NSError *err,NSInteger status)){
+ NSString *nonce=NSUUID.UUID.UUIDString;
+ NSString *urlString=[NSString stringWithFormat:@"https://cr-switch.loon/?%@&nonce=%@",query,
+  [nonce stringByAddingPercentEncodingWithAllowedCharacters:NSCharacterSet.URLQueryAllowedCharacterSet]];
+ NSMutableURLRequest *req=[NSMutableURLRequest requestWithURL:[NSURL URLWithString:urlString]
+  cachePolicy:NSURLRequestReloadIgnoringLocalAndRemoteCacheData timeoutInterval:3];
+ if(routeHeader)[req setValue:routeHeader forHTTPHeaderField:@"X-CR-Route"];
+ [req setValue:nonce forHTTPHeaderField:@"X-CR-Nonce"];
+ NSURLSessionConfiguration *cfg=NSURLSessionConfiguration.ephemeralSessionConfiguration;
+ cfg.timeoutIntervalForRequest=3;cfg.timeoutIntervalForResource=3;cfg.waitsForConnectivity=NO;
+ NSURLSession *session=[NSURLSession sessionWithConfiguration:cfg];
+ [[session dataTaskWithRequest:req completionHandler:^(NSData *data,NSURLResponse *resp,NSError *err){
+  NSDictionary *json=nil;
+  if(!err&&data.length&&data.length<4096){
+   id parsed=[NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+   if([parsed isKindOfClass:NSDictionary.class]&&[parsed[@"ok"] isEqual:@YES]&&[parsed[@"nonce"] isEqual:nonce])json=parsed;
+  }
+  NSInteger status=[resp isKindOfClass:NSHTTPURLResponse.class]?((NSHTTPURLResponse*)resp).statusCode:0;
+  dispatch_async(dispatch_get_main_queue(),^{completion(json,err,status);});
+ }] resume];
+ [session finishTasksAndInvalidate];
+}
+static void crSwitchOnly(NSString *label,NSString *why);
+static void crDrainPending(void){
+ if(crSwitching||!crPendingRoute)return;
+ NSString *label=crPendingRoute;crPendingRoute=nil;
+ if([label isEqual:crLastRoute]&&crTime()-crLastRouteTime<120000000000ull)return;
+ crSwitchOnly(label,@"排队补切");
+}
+// Post-hoc safety net switch (observer / setActive). Never launches or
+// blocks anything; failure alerts (throttled) because traffic may already
+// be running on the wrong route.
+static uint64_t crLastNetAlert;
+static void crSwitchOnly(NSString *label,NSString *why){
+ if(!crToken(label))return;
+ if(crSwitching){crPendingRoute=[label copy];return;}
+ crSwitching=YES;
+ NSUInteger gen=++crGateGen;
+ dispatch_after(dispatch_time(DISPATCH_TIME_NOW,(int64_t)(4.5*NSEC_PER_SEC)),dispatch_get_main_queue(),^{
+  if(crSwitching&&gen==crGateGen){crSwitching=NO;crGateGen++;crLog(@"补切看门狗超时 label=%@",label);crDrainPending();}
+ });
+ crLog(@"补切 route=%@ (%@)",label,why);
+ NSString *q=[NSString stringWithFormat:@"route=%@",
+  [label stringByAddingPercentEncodingWithAllowedCharacters:NSCharacterSet.URLQueryAllowedCharacterSet]];
+ crBridge(q,label,^(NSDictionary *json,NSError *err,NSInteger status){
+  if(gen!=crGateGen)return;
+  crSwitching=NO;crGateGen++;
+  if(json){crLastRoute=[label copy];crLastRouteTime=crTime();crLog(@"补切成功 route=%@",label);}
+  else{
+   crLog(@"补切失败 route=%@ err=%@ status=%ld",label,err.localizedDescription?:@"-",(long)status);
+   if(crTime()-crLastNetAlert>60000000000ull){crLastNetAlert=crTime();
+    crAlert([NSString stringWithFormat:@"线路 %@ 补切未确认，容器可能已在错误线路上运行。请确认 Loon 正在运行。",label]);}
+  }
+  crDrainPending();
+ });
+}
 static void crGate(NSString *app,NSString *cid,void (^launch)(void));
-// 0.5.0: auto-bind an unbound container to CR-OUT's current region, then
-// re-enter crGate so the normal switch+receipt confirmation still runs
-// before launch. Any failure alerts and does not launch (fail-closed).
+// 0.5.0: unbound containers auto-bind to CR-OUT's current region, then go
+// through the same bound gate. Failure is fail-closed (alert, no launch).
 static void crAutoBind(NSString *app,NSString *cid,void (^launch)(void)){
  if(crSwitching){crLog(@"切换进行中，拦截重复点击");crAlert(@"正在切换线路，请稍候再点。");return;}
  crSwitching=YES;
@@ -111,57 +251,38 @@ static void crAutoBind(NSString *app,NSString *cid,void (^launch)(void)){
    crSwitching=NO;crGateGen++;
    crLog(@"默认线路查询看门狗超时，复位闸门，阻止启动");
    crAlert(@"查询当前默认线路超时，未绑定容器未启动。请确认 Loon 正在运行后重试，或在设置里手动绑定线路。");
+   crDrainPending();
   }
  });
- NSString *nonce=NSUUID.UUID.UUIDString;
- NSString *urlString=[NSString stringWithFormat:@"https://cr-switch.loon/?current=1&nonce=%@",
-  [nonce stringByAddingPercentEncodingWithAllowedCharacters:NSCharacterSet.URLQueryAllowedCharacterSet]];
- NSMutableURLRequest *req=[NSMutableURLRequest requestWithURL:[NSURL URLWithString:urlString]
-  cachePolicy:NSURLRequestReloadIgnoringLocalAndRemoteCacheData timeoutInterval:3];
- [req setValue:nonce forHTTPHeaderField:@"X-CR-Nonce"];
- NSURLSessionConfiguration *cfg=NSURLSessionConfiguration.ephemeralSessionConfiguration;
- cfg.timeoutIntervalForRequest=3;cfg.timeoutIntervalForResource=3;cfg.waitsForConnectivity=NO;
- NSURLSession *session=[NSURLSession sessionWithConfiguration:cfg];
- crLog(@"未绑定容器查询当前默认线路 nonce=%@",nonce);
- [[session dataTaskWithRequest:req completionHandler:^(NSData *data,NSURLResponse *resp,NSError *err){
+ crLog(@"未绑定容器查询当前默认线路 app=%@ cid=%@",app,cid);
+ crBridge(@"current=1",nil,^(NSDictionary *json,NSError *err,NSInteger status){
+  if(gen!=crGateGen)return;
+  crSwitching=NO;crGateGen++;
   NSString *letter=nil,*selected=nil;
-  if(!err&&data.length&&data.length<4096){
-   id json=[NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
-   if([json isKindOfClass:NSDictionary.class]&&[json[@"ok"] isEqual:@YES]&&[json[@"nonce"] isEqual:nonce]){
-    id cur=json[@"current"];
-    if([cur isKindOfClass:NSString.class]&&[cur length]==1){
-     unichar c=[cur characterAtIndex:0];
-     if(c>='a'&&c<='h')letter=cur;
-    }
-    if([json[@"selected"] isKindOfClass:NSString.class])selected=json[@"selected"];
-   }
+  id cur=json[@"current"];
+  if([cur isKindOfClass:NSString.class]&&[cur length]==1){
+   unichar c=[cur characterAtIndex:0];
+   if(c>='a'&&c<='h')letter=cur;
   }
-  dispatch_async(dispatch_get_main_queue(),^{
-   if(gen!=crGateGen)return; // watchdog already resolved this attempt
-   crSwitching=NO;crGateGen++;
-   if(!letter){
-    crLog(@"默认线路查询失败 err=%@ status=%ld，阻止启动",err.localizedDescription?:@"-",
-     (long)[resp isKindOfClass:NSHTTPURLResponse.class]?((NSHTTPURLResponse*)resp).statusCode:0);
-    crAlert(@"无法获取当前默认线路（CR-OUT），未绑定容器未启动。请确认 Loon 正在运行且 CR-Bridge 脚本已更新，或在设置里手动绑定线路。");
-    return;
+  if([json[@"selected"] isKindOfClass:NSString.class])selected=json[@"selected"];
+  if(!letter){
+   crLog(@"默认线路查询失败 err=%@ status=%ld，阻止启动",err.localizedDescription?:@"-",(long)status);
+   crAlert(@"无法获取当前默认线路（CR-OUT），未绑定容器未启动。请确认 Loon 正在运行且 CR-Bridge 脚本已更新，或在设置里手动绑定线路。");
+   crDrainPending();return;
+  }
+  if(crWrite(app,cid,nil,letter)){
+   crLog(@"未绑定容器自动绑定 %@（跟随当前状态）selected=%@",letter,selected?:@"-");
+  }else{
+   NSString *now=nil;CRState st=crLookup(app,cid,&now);
+   if(st!=CRPaired||!now){
+    crLog(@"自动绑定写入失败 app=%@ cid=%@ letter=%@，阻止启动",app,cid,letter);
+    crAlert([NSString stringWithFormat:@"自动绑定线路 %@ 写入失败，未启动容器。请到设置里手动绑定。",letter]);
+    crDrainPending();return;
    }
-   // crWrite with old=nil is compare-and-swap: it refuses to overwrite a
-   // binding written meanwhile (e.g. manually in Settings).
-   if(crWrite(app,cid,nil,letter)){
-    crLog(@"未绑定容器自动绑定 %@（跟随当前状态）selected=%@",letter,selected?:@"-");
-   }else{
-    NSString *now=nil;CRState st=crLookup(app,cid,&now);
-    if(st!=CRPaired||!now){
-     crLog(@"自动绑定写入失败 app=%@ cid=%@ letter=%@，阻止启动",app,cid,letter);
-     crAlert([NSString stringWithFormat:@"自动绑定线路 %@ 写入失败，未启动容器。请到设置里手动绑定。",letter]);
-     return;
-    }
-    crLog(@"自动绑定时容器已有绑定 %@，按已有绑定走闸门",now);
-   }
-   crGate(app,cid,launch);
-  });
- }] resume];
- [session finishTasksAndInvalidate];
+   crLog(@"自动绑定时容器已有绑定 %@，按已有绑定走闸门",now);
+  }
+  crGate(app,cid,launch);
+ });
 }
 static void crGate(NSString *app,NSString *cid,void (^launch)(void)){
  NSString *label=nil;CRState state=crLookup(app,cid,&label);
@@ -171,126 +292,223 @@ static void crGate(NSString *app,NSString *cid,void (^launch)(void)){
  if(crSwitching){crLog(@"切换进行中，拦截重复点击");crAlert(@"正在切换线路，请稍候再点。");return;}
  crSwitching=YES;
  NSUInteger gen=++crGateGen;
- // Watchdog: a lost completion must never wedge the gate (or SB UI) forever.
  dispatch_after(dispatch_time(DISPATCH_TIME_NOW,(int64_t)(4.5*NSEC_PER_SEC)),dispatch_get_main_queue(),^{
   if(crSwitching&&gen==crGateGen){
    crSwitching=NO;crGateGen++;
    crLog(@"桥接看门狗超时，复位闸门，阻止启动");
    crAlert(@"线路切换超时，未启动容器。");
+   crDrainPending();
   }
  });
- NSString *nonce=NSUUID.UUID.UUIDString;
- NSString *urlString=[NSString stringWithFormat:@"https://cr-switch.loon/?route=%@&nonce=%@",
-  [label stringByAddingPercentEncodingWithAllowedCharacters:NSCharacterSet.URLQueryAllowedCharacterSet],
-  [nonce stringByAddingPercentEncodingWithAllowedCharacters:NSCharacterSet.URLQueryAllowedCharacterSet]];
- NSMutableURLRequest *req=[NSMutableURLRequest requestWithURL:[NSURL URLWithString:urlString]
-  cachePolicy:NSURLRequestReloadIgnoringLocalAndRemoteCacheData timeoutInterval:3];
- [req setValue:label forHTTPHeaderField:@"X-CR-Route"];
- [req setValue:nonce forHTTPHeaderField:@"X-CR-Nonce"];
- NSURLSessionConfiguration *cfg=NSURLSessionConfiguration.ephemeralSessionConfiguration;
- cfg.timeoutIntervalForRequest=3;cfg.timeoutIntervalForResource=3;cfg.waitsForConnectivity=NO;
- NSURLSession *session=[NSURLSession sessionWithConfiguration:cfg];
- crLog(@"桥接请求 route=%@ nonce=%@",label,nonce);
- [[session dataTaskWithRequest:req completionHandler:^(NSData *data,NSURLResponse *resp,NSError *err){
-  BOOL ok=NO;
-  if(!err&&data.length&&data.length<4096){
-   id json=[NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
-   if([json isKindOfClass:NSDictionary.class])
-    ok=[json[@"ok"] isEqual:@YES]&&[json[@"nonce"] isEqual:nonce];
-  }
-  dispatch_async(dispatch_get_main_queue(),^{
-   if(gen!=crGateGen)return; // watchdog already resolved this attempt
-   crSwitching=NO;crGateGen++;
-   crLog(@"桥接结果 ok=%d err=%@ status=%ld，%@",ok,err.localizedDescription?:@"-",(long)[resp isKindOfClass:NSHTTPURLResponse.class]?((NSHTTPURLResponse*)resp).statusCode:0,ok?@"放行启动":@"阻止启动");
-   if(ok)dispatch_after(dispatch_time(DISPATCH_TIME_NOW,(int64_t)(0.35*NSEC_PER_SEC)),dispatch_get_main_queue(),^{launch();});
-   else crAlert([NSString stringWithFormat:@"线路 %@ 切换未确认（Loon 未响应或回执不符），未启动容器。",label]);
-  });
- }] resume];
- [session finishTasksAndInvalidate];
+ crLog(@"桥接请求 route=%@",label);
+ NSString *q=[NSString stringWithFormat:@"route=%@",
+  [label stringByAddingPercentEncodingWithAllowedCharacters:NSCharacterSet.URLQueryAllowedCharacterSet]];
+ crBridge(q,label,^(NSDictionary *json,NSError *err,NSInteger status){
+  if(gen!=crGateGen)return;
+  crSwitching=NO;crGateGen++;
+  BOOL ok=json!=nil;
+  crLog(@"桥接结果 ok=%d err=%@ status=%ld，%@",ok,err.localizedDescription?:@"-",(long)status,ok?@"放行启动":@"阻止启动");
+  if(ok){
+   crLastRoute=[label copy];crLastRouteTime=crTime();crPendingRoute=nil;
+   dispatch_after(dispatch_time(DISPATCH_TIME_NOW,(int64_t)(0.35*NSEC_PER_SEC)),dispatch_get_main_queue(),^{launch();});
+  }else crAlert([NSString stringWithFormat:@"线路 %@ 切换未确认（Loon 未响应或回执不符），未启动容器。",label]);
+  crDrainPending();
+ });
 }
 static id crWrapHandler(id handler,NSString *cid,NSString *explicitApp){
  NSString *canonical=crRowCID(cid,explicitApp);
  if(!canonical||!handler)return handler;
- NSString *app=[crMenuApp copy];
+ NSString *app=[(explicitApp?:crMenuApp) copy];
  crLog(@"包装菜单 handler app=%@ cid=%@",app,canonical);
  void (^orig)(id)=[handler copy];
  return [^(id action){crGate(app,canonical,^{orig(action);});} copy];
 }
-// 0.4.4: Crane's ask-on-launch picker (_handleAppLaunchContainerPicker in
-// CraneSB) builds one UIAlertAction per container. Its handler block
-// captures containerID at +0x20 and applicationID at +0x30 (verified in
-// both arm64 and arm64e slices of Crane 1.3.18-2). Hook the UIAlertAction
-// factory but act only when the caller PC and the block invoke pointer
-// match that exact call site; decorate the title and gate the handler
-// exactly like the long-press menu. All other callers pass through.
-static uintptr_t crPickerPC,crPickerBlockPC;
-static uintptr_t crAddFieldPC,crCreateActionPC,crCreateBlockPC;
+
+// ---- Block capture feature scan (ask-on-launch picker / create) ----
+// A block's captures start at word 4; the descriptor (word 3) carries the
+// total block size, which bounds the scan. A candidate word is only
+// treated as an object when it is a plausible heap pointer whose class is
+// a registered ObjC class; scalars/doubles/C pointers fail that check.
+// This replaces the fixed capture offsets (+0x20/+0x30 etc.) of 0.5.0,
+// which remain as an exact-mode fast path.
+static NSSet *crClassSet;
+static void crRefreshClassSet(void){
+ @try{
+  unsigned int count=0;Class *list=objc_copyClassList(&count);
+  if(!list)return;
+  NSMutableSet *s=[NSMutableSet setWithCapacity:count];
+  for(unsigned int i=0;i<count;i++)[s addObject:@((uintptr_t)list[i])];
+  free(list);
+  crClassSet=s;
+ }@catch(NSException *e){}
+}
+static id crCandidateObject(uintptr_t word){
+ uintptr_t ptr=word&0x00007fffffffffffULL;
+ if(ptr!=word||ptr<0x100000000ULL||(ptr&7))return nil;
+ Class cls=object_getClass((__bridge id)(void *)ptr);
+ if(!cls||![crClassSet containsObject:@((uintptr_t)cls)])return nil;
+ return (__bridge id)(void *)ptr;
+}
+static NSArray<NSNumber *> *crBlockCaptures(id handler,uintptr_t *invokeOut){
+ if(!handler)return nil;
+ uintptr_t *words=(uintptr_t *)(__bridge void *)handler;
+ uintptr_t invoke=words[2]&0x00007fffffffffffULL;
+ if(invokeOut)*invokeOut=invoke;
+ uintptr_t desc=words[3]&0x00007fffffffffffULL;
+ if(desc<0x100000000ULL||(desc&7))return nil;
+ uintptr_t size=((uintptr_t *)desc)[1];
+ if(size<40||size>8192||(size&7))return nil;
+ NSMutableArray *out=[NSMutableArray array];
+ for(uintptr_t i=4;i<size/8;i++)[out addObject:@(words[i])];
+ return out;
+}
 static char crRouteFieldKey,crRoutePickerKey;
 static NSString *crPendingApp,*crPendingLabel;
 static uint64_t crPendingTime;
+// Picker: captures contain a (containerID, applicationID) string pair that
+// the official API confirms belongs together. Nothing else in CraneSB
+// builds a UIAlertAction with such a pair.
+static BOOL crScanPicker(id handler,NSString **appOut,NSString **cidOut){
+ NSArray *caps=crBlockCaptures(handler,NULL);
+ if(!caps)return NO;
+ NSMutableArray *cids=[NSMutableArray array],*apps=[NSMutableArray array];
+ for(NSNumber *n in caps){
+  id obj=crCandidateObject(n.unsignedLongLongValue);
+  if(![obj isKindOfClass:NSString.class])continue;
+  NSString *cid=crCID(obj);if(cid&&![cids containsObject:cid])[cids addObject:cid];
+  if(crApp(obj)&&![apps containsObject:obj])[apps addObject:obj];
+ }
+ for(NSString *app in apps)for(NSString *cid in cids)
+  if(crIsContainer(app,cid)){*appOut=app;*cidOut=cid;return YES;}
+ return NO;
+}
+// Create: captures contain our route-field alert plus an item exposing
+// applicationID. The associated route field makes this unambiguous.
+static BOOL crScanCreate(id handler,NSString **appOut){
+ NSArray *caps=crBlockCaptures(handler,NULL);
+ if(!caps)return NO;
+ BOOL haveAlert=NO;NSString *app=nil;
+ for(NSNumber *n in caps){
+  id obj=crCandidateObject(n.unsignedLongLongValue);
+  if(!obj)continue;
+  if([obj isKindOfClass:UIAlertController.class]&&objc_getAssociatedObject(obj,&crRouteFieldKey))haveAlert=YES;
+  else if(!app&&[obj respondsToSelector:sel_registerName("applicationID")]){
+   id value=crCall0(obj,sel_registerName("applicationID"));
+   if(crApp(value))app=value;
+  }
+ }
+ if(haveAlert&&app){*appOut=app;return YES;}
+ return NO;
+}
 typedef id (*CRAlertMaker)(id,SEL,id,NSInteger,id);
 static CRAlertMaker crOrigAlert;
 static id crAlertAction(id self,SEL cmd,NSString *title,NSInteger style,id handler){
  uintptr_t caller=crCaller();
- if(caller==crCreateActionPC&&handler)@try{
-  uintptr_t *words=(uintptr_t *)(__bridge void *)handler;
-  uintptr_t invoke=words[2]&0x00007fffffffffffULL;
-  if(invoke==crCreateBlockPC){
-   id alert=(__bridge id)(void *)words[4];
-   id item=(__bridge id)(void *)words[5];
-   UITextField *routeField=objc_getAssociatedObject(alert,&crRouteFieldKey);
+ if(handler&&(crFromCrane(caller)||caller==crPickerPC||caller==crCreateActionPC))@try{
+  uintptr_t invoke=0;NSArray *caps=crBlockCaptures(handler,&invoke);
+  if(!caps&&crExactMode&&(caller==crPickerPC||caller==crCreateActionPC)){
+   uintptr_t *words=(uintptr_t *)(__bridge void *)handler;
+   caps=@[@(words[4]),@(words[5]),@(words[6])];
+  }
+  BOOL invokeCrane=crFromCrane(invoke);
+  // Exact fast path (known UUID): fixed capture layout, 0.5.0 semantics.
+  if(crExactMode&&caller==crCreateActionPC&&invoke==crCreateBlockPC&&caps.count>=2){
+   id alert=crCandidateObject([caps[0] unsignedLongLongValue]);
+   id item=crCandidateObject([caps[1] unsignedLongLongValue]);
+   UITextField *routeField=[alert isKindOfClass:UIAlertController.class]?objc_getAssociatedObject(alert,&crRouteFieldKey):nil;
    if(routeField&&[item respondsToSelector:sel_registerName("applicationID")]){
     void (^orig)(id)=[handler copy];
     handler=[^(id action){
      @try{
-      NSString *app=[item performSelector:sel_registerName("applicationID")];
+      NSString *app=crCall0(item,sel_registerName("applicationID"));
       NSString *label=crLabelFromText(routeField.text);
       crPendingApp=crApp(app)?[app copy]:nil;
       crPendingLabel=crPendingApp?label:nil;
       crPendingTime=crTime();
-      crLog(@"新增容器创建点击 app=%@ label=%@",app,label?:@"不绑定");
+      crLog(@"新增容器创建点击 app=%@ label=%@ (exact)",app,label?:@"不绑定");
      }@catch(NSException *e){crPendingApp=nil;crPendingLabel=nil;}
      orig(action);
     } copy];
+    return crOrigAlert(self,cmd,title,style,handler);
    }
   }
- }@catch(NSException *e){}
- if(caller==crPickerPC&&handler)@try{
-  uintptr_t *words=(uintptr_t *)(__bridge void *)handler;
-  uintptr_t invoke=words[2]&0x00007fffffffffffULL;
-  if(invoke==crPickerBlockPC){
-   id cid=(__bridge id)(void *)words[4];
-   id app=(__bridge id)(void *)words[6];
-   NSString *canonical=crCID(cid);
-   if(canonical&&crApp(app)){
-    title=crMenuText(title,app,canonical);
+  if(crExactMode&&caller==crPickerPC&&invoke==crPickerBlockPC&&caps.count>=3){
+   id cidObj=crCandidateObject([caps[0] unsignedLongLongValue]);
+   id appObj=crCandidateObject([caps[2] unsignedLongLongValue]);
+   NSString *canonical=crCID(cidObj);
+   if(canonical&&crApp(appObj)){
+    title=crMenuText(title,appObj,canonical);
     void (^orig)(id)=[handler copy];
-    NSString *appCopy=[app copy];
+    NSString *appCopy=[appObj copy];
     handler=[^(id action){crGate(appCopy,canonical,^{orig(action);});} copy];
-    crLog(@"包装启动选择菜单 handler app=%@ cid=%@",appCopy,canonical);
-   }else crLog(@"启动选择菜单捕获校验失败 app=%@ cid=%@",app,cid);
+    crLog(@"包装启动选择菜单 handler app=%@ cid=%@ (exact)",appCopy,canonical);
+    return crOrigAlert(self,cmd,title,style,handler);
+   }
+  }
+  // Feature path: block defined in CraneSB (or called from it) plus
+  // capture semantics validated against the official API.
+  if(invokeCrane||crFromCrane(caller)){
+   NSString *app=nil;
+   if(crScanCreate(handler,&app)){
+    // Recover the route field from the captured alert for label reading.
+    UITextField *routeField=nil;
+    for(NSNumber *n in caps){
+     id obj=crCandidateObject(n.unsignedLongLongValue);
+     if([obj isKindOfClass:UIAlertController.class]){
+      routeField=objc_getAssociatedObject(obj,&crRouteFieldKey);
+      if(routeField)break;
+     }
+    }
+    if(routeField){
+     void (^orig)(id)=[handler copy];
+     NSString *appCopy=[app copy];
+     handler=[^(id action){
+      @try{
+       NSString *label=crLabelFromText(routeField.text);
+       crPendingApp=[appCopy copy];
+       crPendingLabel=label;
+       crPendingTime=crTime();
+       crLog(@"新增容器创建点击 app=%@ label=%@ (feature)",appCopy,label?:@"不绑定");
+      }@catch(NSException *e){crPendingApp=nil;crPendingLabel=nil;}
+      orig(action);
+     } copy];
+     return crOrigAlert(self,cmd,title,style,handler);
+    }
+   }
+   NSString *cid=nil;app=nil;
+   if(crScanPicker(handler,&app,&cid)){
+    title=crMenuText(title,app,cid);
+    void (^orig)(id)=[handler copy];
+    NSString *appCopy=[app copy],*cidCopy=[cid copy];
+    handler=[^(id action){crGate(appCopy,cidCopy,^{orig(action);});} copy];
+    crLog(@"包装启动选择菜单 handler app=%@ cid=%@ (feature)",appCopy,cidCopy);
+    return crOrigAlert(self,cmd,title,style,handler);
+   }
   }
  }@catch(NSException *e){}
  return crOrigAlert(self,cmd,title,style,handler);
 }
-// 0.4.5: route picker in Crane's new-container alert (CRNewContainerAlert
-// configure:requirePasscodeForActions: in CraneSB). That method adds one
-// name text field, then a create action whose handler block captures the
-// alert at +0x20 and the alert item (with applicationID) at +0x28, and
-// calls -[CraneManager createNewContainerWithName:forApplicationWithIdentifier:]
-// which returns the new container identifier. We hook exactly those three
-// points with caller-PC / block-invoke guards (Crane 1.3.18-2 only):
-// add a second text field with a UIPickerView input, remember the chosen
-// label when create is tapped, and write the binding when the manager
-// returns the new container ID. Any mismatch passes through untouched.
+// New-container route picker field. Feature match: called from CraneSB,
+// alert has exactly one existing text field, empty and not secure (a name
+// field; rename fields are prefilled, passcode fields are secure). If
+// CRNewContainerAlert is a UIAlertController subclass in this Crane
+// version, require it; exact mode trusts the known call site instead.
 typedef void (*CRAddField)(id,SEL,id);
 static CRAddField crOrigAddField;
 static void crAddFieldHook(id self,SEL cmd,id handler){
+ uintptr_t caller=crCaller();
  crOrigAddField(self,cmd,handler);
- if(crCaller()!=crAddFieldPC)return;
+ if(caller!=crAddFieldPC&&!crFromCrane(caller))return;
  @try{
   UIAlertController *alert=(UIAlertController *)self;
   if(alert.textFields.count!=1)return;
+  if(objc_getAssociatedObject(alert,&crRouteFieldKey))return;
+  UITextField *first=alert.textFields.firstObject;
+  if(first.secureTextEntry||first.text.length)return;
+  if(caller!=crAddFieldPC){
+   Class known=objc_lookUpClass("CRNewContainerAlert");
+   if(known&&[known isSubclassOfClass:UIAlertController.class]&&![alert isKindOfClass:known])return;
+  }
   __block UITextField *routeField=nil;
   __block CRRoutePicker *picker=nil;
   crOrigAddField(self,cmd,^(UITextField *tf){
@@ -299,9 +517,11 @@ static void crAddFieldHook(id self,SEL cmd,id handler){
   });
   objc_setAssociatedObject(alert,&crRouteFieldKey,routeField,OBJC_ASSOCIATION_RETAIN_NONATOMIC);
   objc_setAssociatedObject(alert,&crRoutePickerKey,picker,OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-  crLog(@"新增容器弹窗已加入代理策略选择");
+  crLog(@"新增容器弹窗已加入代理策略选择 (%@)",caller==crAddFieldPC?@"exact":@"feature");
  }@catch(NSException *e){crLog(@"新增容器弹窗加策略选择失败 %@",e.reason);}
 }
+// Official API: createNewContainerWithName:forApplicationWithIdentifier:
+// returns the new container ID in every documented libCrane version.
 typedef id (*CRCreateContainer)(id,SEL,id,id);
 static CRCreateContainer crOrigCreate;
 static id crCreateHook(id self,SEL cmd,NSString *name,NSString *app){
@@ -323,102 +543,242 @@ static id crCreateHook(id self,SEL cmd,NSString *name,NSString *app){
  crPendingApp=nil;crPendingLabel=nil;
  return cid;
 }
-typedef id (*CRSettingsGetter)(id,SEL,id);
-typedef id (*CRActionMaker)(id,SEL,id,id,id,id);
-typedef id (*CRBadgeMaker)(id,SEL,id,id,id,id,id,id);
-static CRSettingsGetter crOrigSettings;
-static CRActionMaker crOrigAction;
-static CRBadgeMaker crOrigBadge;
+// Official API: applicationSettingsForApplicationWithIdentifier: supplies
+// the fresh menu context (app + container IDs) for UIAction rows, which
+// carry no application argument of their own.
 static id crObserve(id self,SEL sel,NSString *app){
- uintptr_t caller=crCaller();
  id result=crOrigSettings(self,sel,app);
- if(caller!=crCapturePC||!NSThread.isMainThread)return result;
- crMenuApp=nil;crMenuIDs=nil;
+ if(!NSThread.isMainThread||!crApp(app))return result;
  @try{
-  if(!crApp(app)||![result isKindOfClass:NSDictionary.class])return result;
-  NSArray *containers=result[@"Containers"];
-  if(![containers isKindOfClass:NSArray.class]||!containers.count||containers.count>256)return result;
-  NSMutableSet *ids=[NSMutableSet set];
-  for(id item in containers){
-   if(![item isKindOfClass:NSDictionary.class])continue;
-   NSString *cid=crCID(item[@"identifier"]);if(cid)[ids addObject:cid];
-  }
-  if(ids.count){crMenuApp=[app copy];crMenuIDs=[ids copy];crSeenTime=crTime();}
- }@catch(NSException *e){crMenuApp=nil;crMenuIDs=nil;}
+  NSSet *ids=crIDsFromSettings(result);
+  if(ids){crMenuApp=[app copy];crMenuIDs=ids;crSeenTime=crTime();}
+ }@catch(NSException *e){}
  return result;
 }
+typedef id (*CRActionMaker)(id,SEL,id,id,id,id);
+typedef id (*CRBadgeMaker)(id,SEL,id,id,id,id,id,id);
+static CRActionMaker crOrigAction;
+static CRBadgeMaker crOrigBadge;
 static id crAction(id self,SEL cmd,NSString *title,id image,NSString *identifier,id handler){
- if(crCaller()==crActionPC) @try{title=crRowTitle(title,identifier,nil);handler=crWrapHandler(handler,identifier,nil);} @catch(NSException *e){}
+ uintptr_t caller=crCaller();
+ // UIAction is system-wide: only CraneSB call sites are candidates, and
+ // only when the identifier is a container of the fresh-context app.
+ if(caller==crActionPC||crFromCrane(caller))@try{
+  NSString *canonical=crRowCID(identifier,nil);
+  if(canonical){title=crMenuText(title,crMenuApp,canonical);handler=crWrapHandler(handler,identifier,nil);}
+ }@catch(NSException *e){}
  return crOrigAction(self,cmd,title,image,identifier,handler);
 }
 static id crBadge(id self,SEL cmd,NSString *title,id badge,id image,NSString *identifier,NSString *app,id handler){
- if(crCaller()==crBadgePC) @try{if(crApp(app)){title=crRowTitle(title,identifier,app);handler=crWrapHandler(handler,identifier,app);}} @catch(NSException *e){}
+ // CRBadgeAction is Crane's own class: the factory itself is the signal.
+ // Wrap only when (app, identifier) is a verified container pair.
+ @try{
+  NSString *canonical=crRowCID(identifier,app);
+  if(canonical){title=crMenuText(title,app,canonical);handler=crWrapHandler(handler,identifier,app);}
+ }@catch(NSException *e){}
  return crOrigBadge(self,cmd,title,badge,image,identifier,app,handler);
 }
-#ifndef CR_LAB
-static NSString *const crSB64=@"876E1F28-97D7-300C-9287-EFEF45CD9B88";
-static NSString *const crSBE=@"D37F5643-0736-3D40-8DC9-E7DBD7F13C15";
-static void crMenuBind(void){
- if(crSBBase||!NSThread.isMainThread)return;
- Class badge=objc_lookUpClass("CRBadgeAction"),mgr=objc_lookUpClass("CraneManager");
- if(!badge||!mgr){crLog(@"守卫失败：CRBadgeAction/CraneManager 类未找到 badge=%p mgr=%p",badge,mgr);return;}
- const char *bp=class_getImageName(badge),*mp=class_getImageName(mgr);
- if(!bp||!mp||!strstr(bp,"/CraneSB.dylib")||!strstr(mp,"/libcrane.dylib")){crLog(@"守卫失败：镜像路径不符 bp=%s mp=%s",bp?:"(null)",mp?:"(null)");return;}
- const struct mach_header *sb=NULL,*lib=NULL;
- for(uint32_t i=0;i<_dyld_image_count();i++){
-  const char *p=_dyld_get_image_name(i);if(!p)continue;
-  if(!strcmp(p,bp))sb=_dyld_get_image_header(i);
-  if(!strcmp(p,mp))lib=_dyld_get_image_header(i);
- }
- if(!crExact(sb,crSB64,crSBE)||!crExact(lib,@"7FB19E19-C075-38CA-BE63-3F1857060A8F",@"D788F33D-CB94-339A-8228-9186C1D6449F")){crLog(@"守卫失败：CraneSB/libcrane UUID 不匹配 sb=%p lib=%p",sb,lib);return;}
- BOOL pac=(sb->cpusubtype&0xff)==2;
- Method m=class_getInstanceMethod(mgr,sel_registerName("applicationSettingsForApplicationWithIdentifier:"));
- Method a=class_getClassMethod(UIAction.class,@selector(actionWithTitle:image:identifier:handler:));
- Method b=class_getClassMethod(badge,sel_registerName("actionWithTitle:badgeText:image:identifier:associatedApplicationIdentifier:handler:"));
- Method p=class_getClassMethod(UIAlertAction.class,@selector(actionWithTitle:style:handler:));
- if(!crABI(m,"@24@0:8@16")||!crABI(a,"@48@0:8@16@24@32@?40")||!crABI(b,"@64@0:8@16@24@32@40@48@?56")||!crABI(p,"@40@0:8@16q24@?32")){crLog(@"守卫失败：方法 ABI 不匹配");return;}
- IMP mi=method_getImplementation(m),ai=method_getImplementation(a),bi=method_getImplementation(b),pi=method_getImplementation(p);
- if(!mi||!ai||!bi||!pi||mi==(IMP)crObserve||ai==(IMP)crAction||bi==(IMP)crBadge||pi==(IMP)crAlertAction){crLog(@"守卫失败：IMP 为空或已绑定");return;}
- crOrigSettings=(CRSettingsGetter)mi;crOrigAction=(CRActionMaker)ai;crOrigBadge=(CRBadgeMaker)bi;crOrigAlert=(CRAlertMaker)pi;
- crSBBase=(uintptr_t)sb;
- crCapturePC=crSBBase+(pac?0xf93c:0xeaf4);
- crActionPC=crSBBase+(pac?0xfc50:0xedbc);
- crBadgePC=crSBBase+(pac?0xfc18:0xed84);
- crPickerPC=crSBBase+(pac?0xeec0:0xe14c);
- crPickerBlockPC=crSBBase+(pac?0xf108:0xe394);
- crAddFieldPC=crSBBase+(pac?0x637c:0x605c);
- crCreateActionPC=crSBBase+(pac?0x6418:0x60e0);
- crCreateBlockPC=crSBBase+(pac?0x6570:0x6208);
- method_setImplementation(m,(IMP)crObserve);
- method_setImplementation(a,(IMP)crAction);
- method_setImplementation(b,(IMP)crBadge);
- method_setImplementation(p,(IMP)crAlertAction);
- crLog(@"守卫通过，菜单 hook 已绑定 pac=%d",pac);
- // 0.4.5 new-container route picker: optional, never break the menu hooks.
+// ---- Post-hoc safety net: official setActive + CraneManagerObserver ----
+// Any path that activates a container without going through the gate
+// (Activator, shortcuts, future Crane UI, a feature-match miss) still gets
+// its route switched after the fact. This cannot un-launch the app or
+// recall traffic already sent on the old route; it only fixes what
+// follows. Unbound containers are left alone here (auto-bind stays a
+// launch-gate decision, not a settings-change side effect).
+static uint64_t crNetReadyTime;
+static NSMutableDictionary *crActiveCache;
+static void crNoteActive(NSString *app,NSString *cid,NSString *source){
+ if(!crApp(app)||!crCID(cid))return;
+ dispatch_async(dispatch_get_main_queue(),^{
+  @try{
+   if(!crActiveCache)crActiveCache=[NSMutableDictionary dictionary];
+   NSString *prev=crActiveCache[app];
+   crActiveCache[app]=[cid copy];
+   if([prev isEqual:cid])return;
+   if(crTime()<crNetReadyTime){crLog(@"补切抑制（绑定后宽限期）app=%@ cid=%@ (%@)",app,cid,source);return;}
+   NSString *label=nil;CRState st=crLookup(app,cid,&label);
+   if(st!=CRPaired||!label)return;
+   if([label isEqual:crLastRoute]&&crTime()-crLastRouteTime<120000000000ull)return;
+   crLog(@"检测到容器激活 app=%@ cid=%@ label=%@ (%@)",app,cid,label,source);
+   crSwitchOnly(label,source);
+  }@catch(NSException *e){}
+ });
+}
+typedef void (*CRSetActive)(id,SEL,id,id);
+typedef void (*CRSetActiveBio)(id,SEL,id,id,id);
+static CRSetActive crOrigSetActive;
+static CRSetActiveBio crOrigSetActiveBio;
+static void crSetActiveHook(id self,SEL cmd,NSString *cid,NSString *app){
+ crOrigSetActive(self,cmd,cid,app);
+ crNoteActive(app,cid,@"setActive");
+}
+static void crSetActiveBioHook(id self,SEL cmd,NSString *cid,NSString *app,void (^handler)(BOOL)){
+ void (^wrapped)(BOOL)=handler?^(BOOL ok){if(ok)crNoteActive(app,cid,@"setActiveBio");handler(ok);}:nil;
+ crOrigSetActiveBio(self,cmd,cid,app,wrapped);
+}
+@interface CRRouteObserver : NSObject
+@end
+@implementation CRRouteObserver
+- (void)didChangeSettingsForApplicationWithIdentifier:(NSString *)app{
  @try{
-  Method f=class_getInstanceMethod(UIAlertController.class,@selector(addTextFieldWithConfigurationHandler:));
-  Method cc=class_getInstanceMethod(mgr,sel_registerName("createNewContainerWithName:forApplicationWithIdentifier:"));
-  IMP fi=f?method_getImplementation(f):NULL,ci=cc?method_getImplementation(cc):NULL;
-  if(fi&&ci&&fi!=(IMP)crAddFieldHook&&ci!=(IMP)crCreateHook){
-   crOrigAddField=(CRAddField)fi;crOrigCreate=(CRCreateContainer)ci;
-   method_setImplementation(f,(IMP)crAddFieldHook);
-   method_setImplementation(cc,(IMP)crCreateHook);
-   crLog(@"新增容器策略选择 hook 已绑定 addFieldABI=%s createABI=%s",
-    f?method_getTypeEncoding(f):"-",cc?method_getTypeEncoding(cc):"-");
-  }else crLog(@"新增容器策略选择 hook 未绑定 f=%p cc=%p",f,cc);
- }@catch(NSException *e){crLog(@"新增容器策略选择 hook 绑定异常 %@",e.reason);}
+  SEL sel=sel_registerName("activeContainerIdentifierForApplicationWithIdentifier:");
+  if(crMgr&&[crMgr respondsToSelector:sel]){
+   id cid=crCall1(crMgr,sel,app);
+   if([cid isKindOfClass:NSString.class])crNoteActive(app,cid,@"observer");
+  }
+ }@catch(NSException *e){}
+}
+- (void)didChangeContainersOfApplicationWithIdentifier:(NSString *)app{
+ if(crMemberCache&&app)crMemberCache[app]=nil;
+}
+@end
+static CRRouteObserver *crObserver;
+
+// ---- Per-feature binding: each feature binds or degrades on its own ----
+static BOOL crBoundSettings,crBoundBadge,crBoundAction,crBoundAlert,crBoundField,crBoundCreate,crBoundNet;
+static BOOL crFailedSettings,crFailedBadge,crFailedAction,crFailedAlert,crFailedField,crFailedCreate,crFailedNet;
+static const struct mach_header *crFindImage(const char *suffix){
+ size_t n=strlen(suffix);
+ for(uint32_t i=0;i<_dyld_image_count();i++){
+  const char *p=_dyld_get_image_name(i);
+  if(p&&strlen(p)>=n&&!strcmp(p+strlen(p)-n,suffix))return _dyld_get_image_header(i);
+ }
+ return NULL;
+}
+static BOOL crHook(Class cls,SEL sel,BOOL isClass,const char *ret,const char *args,IMP hook,IMP *origOut){
+ Method m=isClass?class_getClassMethod(cls,sel):class_getInstanceMethod(cls,sel);
+ if(!crSig(m,ret,args))return NO;
+ IMP imp=method_getImplementation(m);
+ if(!imp||imp==hook)return NO;
+ *origOut=imp;
+ method_setImplementation(m,hook);
+ return YES;
+}
+#ifndef CR_LAB
+static void crMenuBind(void){
+ if(!NSThread.isMainThread)return;
+ if(crBoundSettings&&crBoundBadge&&crBoundAction&&crBoundAlert&&crBoundField&&crBoundCreate&&crBoundNet)return;
+ Class badge=objc_lookUpClass("CRBadgeAction"),mgr=objc_lookUpClass("CraneManager");
+ const struct mach_header *sb=crFindImage("/CraneSB.dylib");
+ if(sb&&!crSBBase){
+  uintptr_t base=0,end=0;
+  if(crImageRange(sb,&base,&end)){crSBBase=base;crSBEnd=end;}
+  crExactMode=crExact(sb,@"876E1F28-97D7-300C-9287-EFEF45CD9B88",@"D37F5643-0736-3D40-8DC9-E7DBD7F13C15");
+  if(crExactMode){
+   BOOL pac=(sb->cpusubtype&0xff)==2;
+   crCapturePC=crSBBase+(pac?0xf93c:0xeaf4);
+   crActionPC=crSBBase+(pac?0xfc50:0xedbc);
+   crBadgePC=crSBBase+(pac?0xfc18:0xed84);
+   crPickerPC=crSBBase+(pac?0xeec0:0xe14c);
+   crPickerBlockPC=crSBBase+(pac?0xf108:0xe394);
+   crAddFieldPC=crSBBase+(pac?0x637c:0x605c);
+   crCreateActionPC=crSBBase+(pac?0x6418:0x60e0);
+   crCreateBlockPC=crSBBase+(pac?0x6570:0x6208);
+  }
+  crLog(@"CraneSB 已定位 mode=%@ range=%p-%p",crExactMode?@"exact+feature":@"feature",(void *)crSBBase,(void *)crSBEnd);
+ }
+ if(mgr&&!crMgr)@try{
+  Method shared=class_getClassMethod(mgr,sel_registerName("sharedManager"));
+  if(crSig(shared,"@",NULL))crMgr=crCall0((id)mgr,sel_registerName("sharedManager"));
+ }@catch(NSException *e){}
+ // Settings context (official API).
+ if(mgr&&!crBoundSettings&&!crFailedSettings){
+  IMP orig=NULL;
+  if(crHook(mgr,sel_registerName("applicationSettingsForApplicationWithIdentifier:"),NO,"@","@",(IMP)crObserve,&orig)){
+   crOrigSettings=(CRSettingsGetter)orig;crBoundSettings=YES;crLog(@"feature settings-context 已绑定");
+  }else{crFailedSettings=YES;crLog(@"feature settings-context 降级：方法签名不符");}
+ }
+ // Long-press menu badge rows (Crane's own class).
+ if(badge&&!crBoundBadge&&!crFailedBadge){
+  IMP orig=NULL;
+  if(crHook(badge,sel_registerName("actionWithTitle:badgeText:image:identifier:associatedApplicationIdentifier:handler:"),YES,"@","@@@@@?",(IMP)crBadge,&orig)){
+   crOrigBadge=(CRBadgeMaker)orig;crBoundBadge=YES;crLog(@"feature menu-badge 已绑定");
+  }else{crFailedBadge=YES;crLog(@"feature menu-badge 降级：类/签名不符");}
+ }
+ // System-wide factories: only bind once the CraneSB range is known, so
+ // caller discrimination is always available. Absent image = retry later,
+ // not a permanent failure.
+ if(crSBBase&&!crBoundAction&&!crFailedAction){
+  IMP orig=NULL;
+  if(crHook(UIAction.class,@selector(actionWithTitle:image:identifier:handler:),YES,"@","@@@?",(IMP)crAction,&orig)){
+   crOrigAction=(CRActionMaker)orig;crBoundAction=YES;crLog(@"feature menu-action 已绑定");
+  }else{crFailedAction=YES;crLog(@"feature menu-action 降级：签名不符");}
+ }
+ if(crSBBase&&!crBoundAlert&&!crFailedAlert){
+  IMP orig=NULL;
+  if(crHook(UIAlertAction.class,@selector(actionWithTitle:style:handler:),YES,"@","@q?",(IMP)crAlertAction,&orig)){
+   crOrigAlert=(CRAlertMaker)orig;crBoundAlert=YES;crRefreshClassSet();crLog(@"feature picker/create-alert 已绑定");
+  }else{crFailedAlert=YES;crLog(@"feature picker/create-alert 降级：签名不符");}
+ }
+ if(crSBBase&&!crBoundField&&!crFailedField){
+  IMP orig=NULL;
+  if(crHook(UIAlertController.class,@selector(addTextFieldWithConfigurationHandler:),NO,"v","?",(IMP)crAddFieldHook,&orig)){
+   crOrigAddField=(CRAddField)orig;crBoundField=YES;crLog(@"feature new-container-field 已绑定");
+  }else{crFailedField=YES;crLog(@"feature new-container-field 降级：签名不符");}
+ }
+ if(mgr&&!crBoundCreate&&!crFailedCreate){
+  IMP orig=NULL;
+  if(crHook(mgr,sel_registerName("createNewContainerWithName:forApplicationWithIdentifier:"),NO,"@","@@",(IMP)crCreateHook,&orig)){
+   crOrigCreate=(CRCreateContainer)orig;crBoundCreate=YES;crLog(@"feature create-bind 已绑定");
+  }else{crFailedCreate=YES;crLog(@"feature create-bind 降级：签名不符");}
+ }
+ // Safety net: setActive hooks + observer (official API). Bound as one
+ // feature; either half alone still helps, so partial success counts.
+ if(mgr&&crMgr&&!crBoundNet&&!crFailedNet){
+  BOOL any=NO;IMP orig=NULL;
+  if(crHook(mgr,sel_registerName("setActiveContainerIdentifier:forApplicationWithIdentifier:"),NO,"v","@@",(IMP)crSetActiveHook,&orig)){
+   crOrigSetActive=(CRSetActive)orig;any=YES;
+  }
+  orig=NULL;
+  if(crHook(mgr,sel_registerName("setActiveContainerIdentifier:forApplicationWithIdentifier:usingBiometricsIfNeededWithSuccessHandler:"),NO,"v","@@?",(IMP)crSetActiveBioHook,&orig)){
+   crOrigSetActiveBio=(CRSetActiveBio)orig;any=YES;
+  }
+  @try{
+   SEL add=sel_registerName("addObserver:");
+   Method m=class_getInstanceMethod(mgr,add);
+   if(crSig(m,"v","@")){
+    if(!crObserver)crObserver=[CRRouteObserver new];
+    (void)crCall1(crMgr,add,crObserver);
+    any=YES;
+   }
+  }@catch(NSException *e){}
+  if(any){
+   crBoundNet=YES;
+   // Grace period: activations replayed during SpringBoard startup must
+   // not hijack CR-OUT; the launch gate covers real launches meanwhile.
+   crNetReadyTime=crTime()+15000000000ull;
+   // Seed the active cache without switching anything.
+   @try{
+    SEL appsSel=sel_registerName("identfiersOfApplicationsThatHaveNonDefaultContainers");
+    if(![crMgr respondsToSelector:appsSel])appsSel=sel_registerName("identifiersOfApplicationsThatHaveNonDefaultContainers");
+    SEL activeSel=sel_registerName("activeContainerIdentifierForApplicationWithIdentifier:");
+    if([crMgr respondsToSelector:appsSel]&&[crMgr respondsToSelector:activeSel]){
+     id apps=crCall0(crMgr,appsSel);
+     if([apps isKindOfClass:NSArray.class]){
+      if(!crActiveCache)crActiveCache=[NSMutableDictionary dictionary];
+      for(id app in apps){
+       if(!crApp(app))continue;
+       id cid=crCall1(crMgr,activeSel,app);
+       if(crCID(cid))crActiveCache[app]=cid;
+      }
+     }
+    }
+   }@catch(NSException *e){}
+   crLog(@"feature safety-net 已绑定 setActive=%d bio=%d observer=%d",crOrigSetActive!=NULL,crOrigSetActiveBio!=NULL,crObserver!=nil);
+  }else{crFailedNet=YES;crLog(@"feature safety-net 降级：官方 API 不可用");}
+ }
 }
 static void crMenuImage(const struct mach_header *h,intptr_t slide){
- static const uint8_t a[]={0x87,0x6e,0x1f,0x28,0x97,0xd7,0x30,0x0c,0x92,0x87,0xef,0xef,0x45,0xcd,0x9b,0x88};
- static const uint8_t b[]={0xd3,0x7f,0x56,0x43,0x07,0x36,0x3d,0x40,0x8d,0xc9,0xe7,0xdb,0xd7,0xf1,0x3c,0x15};
- const uint8_t *id=crUUID(h);
- if(id&&(!memcmp(id,a,16)||!memcmp(id,b,16)))dispatch_async(dispatch_get_main_queue(),^{crMenuBind();});
+ dispatch_async(dispatch_get_main_queue(),^{crMenuBind();});
 }
 __attribute__((constructor)) static void crMenuStart(void){@autoreleasepool{
  if(![NSBundle.mainBundle.bundleIdentifier isEqual:@"com.apple.springboard"])return;
- crLog(@"ZZCraneRuleMenu dylib 已加载 0.5.0");
+ crLog(@"ZZCraneRuleMenu dylib 已加载 0.6.0");
  _dyld_register_func_for_add_image(crMenuImage);
- // Wait until the loader has returned before inspecting Objective-C classes.
  dispatch_async(dispatch_get_main_queue(),^{crMenuBind();});
+ // CraneSB/libcrane may load after us; image-add covers most cases, these
+ // retries cover a sharedManager that was not ready on first bind.
+ dispatch_after(dispatch_time(DISPATCH_TIME_NOW,(int64_t)(2*NSEC_PER_SEC)),dispatch_get_main_queue(),^{crMenuBind();});
+ dispatch_after(dispatch_time(DISPATCH_TIME_NOW,(int64_t)(10*NSEC_PER_SEC)),dispatch_get_main_queue(),^{crMenuBind();});
 }}
 #endif
