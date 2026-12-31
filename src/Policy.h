@@ -4,6 +4,7 @@
 #import <mach-o/dyld.h>
 #import <mach-o/loader.h>
 #import <objc/runtime.h>
+#import <objc/message.h>
 #import <dlfcn.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -44,7 +45,6 @@ static NSString *crFilename(NSString *app,NSString *cid){
  for(size_t i=0;i<sizeof(digest);i++)[out appendFormat:@"%02x",digest[i]];
  return out;
 }
-static BOOL crABI(Method m,const char *abi){return m&&!strcmp(abi,method_getTypeEncoding(m));}
 static const uint8_t *crUUID(const struct mach_header *h){
  if(!h||h->magic!=MH_MAGIC_64||h->sizeofcmds>1024*1024)return NULL;
  const uint8_t *p=(const uint8_t *)h+sizeof(struct mach_header_64),*end=p+h->sizeofcmds;
@@ -82,6 +82,57 @@ static CRState crLookup(NSString *app,NSString *cid,NSString **value){
  if(value)*value=nil;NSString *file=crFilename(app,cid);if(!file)return CRUnknown;
  int dir=crDir();if(dir<0)return errno==ENOENT?CRUnset:CRUnknown;
  CRState s=crReadAt(dir,file,value);close(dir);return s;
+}
+// 0.6.0: version-agnostic helpers. crSig checks a method's return/argument
+// TYPES only (via method_copyArgumentType, which carries no frame offsets),
+// so it survives iOS/arch encoding-offset differences that exact type
+// encoding string comparison did not. args: one char per explicit argument;
+// '@' object, '?' block (@?), 'B' BOOL (B or legacy c), 'q' NSInteger-like
+// (q/Q/i/I), ':' SEL, '#' Class, '*' anything.
+static BOOL crSig(Method m,const char *ret,const char *args){
+ if(!m)return NO;
+ char rbuf[64];method_getReturnType(m,rbuf,sizeof(rbuf));
+ if(ret&&rbuf[0]!=ret[0]&&!(ret[0]=='B'&&(rbuf[0]=='B'||rbuf[0]=='c')))return NO;
+ NSUInteger want=args?strlen(args):0;
+ if(method_getNumberOfArguments(m)!=want+2)return NO;
+ for(NSUInteger i=0;i<want;i++){
+  char *t=method_copyArgumentType(m,(unsigned)(i+2));
+  if(!t)return NO;
+  char c=args[i];BOOL ok=YES;
+  if(c=='*')ok=YES;
+  else if(c=='?')ok=(t[0]=='@'&&t[1]=='?');
+  else if(c=='B')ok=(t[0]=='B'||t[0]=='c');
+  else if(c=='q')ok=(t[0]=='q'||t[0]=='Q'||t[0]=='i'||t[0]=='I');
+  else ok=(t[0]==c);
+  free(t);
+  if(!ok)return NO;
+ }
+ return YES;
+}
+// Address range [base,end) of a loaded image, from its LC_SEGMENT_64s.
+// Used for "caller/block-invoke lies inside CraneSB" feature matching,
+// which needs no per-version offsets.
+static BOOL crImageRange(const struct mach_header *h,uintptr_t *base,uintptr_t *end){
+ if(!h||h->magic!=MH_MAGIC_64||h->sizeofcmds>1024*1024)return NO;
+ const uint8_t *p=(const uint8_t *)h+sizeof(struct mach_header_64),*lim=p+h->sizeofcmds;
+ uint64_t textVM=0,maxEnd=0;BOOL haveText=NO;
+ for(uint32_t i=0;i<h->ncmds&&lim-p>=sizeof(struct load_command);i++){
+  const struct load_command *l=(const void *)p;
+  if(l->cmdsize<sizeof(*l)||l->cmdsize>(size_t)(lim-p))return NO;
+  if(l->cmd==LC_SEGMENT_64&&l->cmdsize>=sizeof(struct segment_command_64)){
+   const struct segment_command_64 *s=(const void *)p;
+   if(!strncmp(s->segname,"__TEXT",16)){textVM=s->vmaddr;haveText=YES;}
+   uint64_t e=s->vmaddr+s->vmsize;if(e>maxEnd)maxEnd=e;
+  }
+  p+=l->cmdsize;
+ }
+ if(!haveText||maxEnd<=textVM)return NO;
+ if(base)*base=(uintptr_t)h;
+ if(end)*end=(uintptr_t)h+(uintptr_t)(maxEnd-textVM);
+ return YES;
+}
+static BOOL crInRange(uintptr_t ptr,uintptr_t base,uintptr_t end){
+ return base&&end>base&&ptr>=base&&ptr<end;
 }
 #ifdef CR_WRITER
 static BOOL crWrite(NSString *app,NSString *cid,NSString *old,NSString *newToken){
