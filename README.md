@@ -74,7 +74,7 @@ hostname = cr-switch.loon
 
 代号表：ai→CR-AI-meta-ai，twitter→CR-Twitter，appstore→CR-AppStore，openai→CR-OpenAI，tiktok→CR-TikTok，google→CR-Google，telegram→CR-Telegram，github→CR-GitHub，netflix→CR-Netflix，youtube→CR-Youtube，disney→CR-Disney，facebook→CR-Facebook，instagram→CR-Instagram，spotify→CR-Spotify，onedrive→CR-OneDrive，out→CR-OUT。
 
-选项查询：`https://cr-switch.loon/?list=1` 返回分级选项 JSON，插件菜单打开时拉取——改脚本代号/配置档，插件选项自动更新，不用更新 deb。当前状态查询：`?current=1` 返回 CR-OUT 当前选中对应的标识，未绑定容器自动补绑用。
+选项查询：`https://cr-switch.loon/?list=1` 返回分级选项 JSON，插件菜单打开时拉取——改脚本代号/配置档，插件选项自动更新，不用更新 deb。各组默认表：`?defaults=1` 恢复各组默认、`?defaults-table=1` 读表、`?set-default-group=<组>&value=<字母>` 逐组设置（插件设置用）。
 
 ## Crane 插件适配
 
@@ -88,7 +88,7 @@ hostname = cr-switch.loon
 - **精确守卫**：只对 Crane 1.3.18-2 的确切调用点（caller PC + block invoke 双匹配 + 镜像 UUID）动作，其它调用原样透传，不误伤系统菜单（分享菜单等）
 - **闸门在原 handler 之前**：切组确认后才执行原启动流程，生物识别等原流程不受影响；失败/超时弹窗且不启动
 - **分级选择菜单**：一级类型（不绑定/全局地区/按规则/配置档）→ 二级代号 → 三级地区，设置页与新增容器弹窗共用，选项动态拉取自桥接脚本，拉不到用内置列表兜底，无手动输入
-- **未绑定自动补绑**：未绑定容器启动时读当前 CR-OUT 状态，自动绑为当前地区标识并走闸门
+- **未绑定跟随各组默认**：未绑定容器启动时各 CR 规则组恢复到默认表状态后放行，不写入统一绑定
 - **弹窗独立窗口**呈现，不劫持 SpringBoard 呈现链（旧版曾与系统分享菜单冲突）；日志异步写、1MB 截断；闸门看门狗防锁死
 - **日志**：`/var/jb/var/mobile/Library/CraneRule/craneroute.log`，记录加载、守卫、点击、桥接、放行/阻止
 - 绑定文件存 `/var/jb/var/mobile/Library/CraneRule/`，0600，文件名是 app+容器 ID 的哈希
