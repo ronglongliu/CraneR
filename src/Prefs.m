@@ -69,9 +69,12 @@ static NSString *crTitle(CRState state,NSString *token){
  [v presentViewController:a animated:YES completion:nil];
 }
 @end
+// 0.6.0: type-only signature checks (crSig), no frame offsets, so the
+// checks survive iOS/arch encoding differences. PSSpecifier is a public
+// Preferences framework class; its shape is not Crane-version specific.
 static BOOL crCheckSpec(Class c){
- return crABI(class_getClassMethod(c,@selector(preferenceSpecifierNamed:target:set:get:detail:cell:edit:)),"@72@0:8@16@24:32:40#48q56#64")&&
- crABI(class_getClassMethod(c,@selector(groupSpecifierWithName:)),"@24@0:8@16")&&crABI(class_getInstanceMethod(c,@selector(setProperty:forKey:)),"v32@0:8@16@24")&&crABI(class_getInstanceMethod(c,@selector(propertyForKey:)),"@24@0:8@16")&&crABI(class_getInstanceMethod(c,@selector(setButtonAction:)),"v24@0:8:16")&&crABI(class_getInstanceMethod(c,@selector(setName:)),"v24@0:8@16");
+ return c&&crSig(class_getClassMethod(c,@selector(preferenceSpecifierNamed:target:set:get:detail:cell:edit:)),"@","@@::#q#")&&
+ crSig(class_getClassMethod(c,@selector(groupSpecifierWithName:)),"@","@")&&crSig(class_getInstanceMethod(c,@selector(setProperty:forKey:)),"v","@@")&&crSig(class_getInstanceMethod(c,@selector(propertyForKey:)),"@","@")&&crSig(class_getInstanceMethod(c,@selector(setButtonAction:)),"v",":")&&crSig(class_getInstanceMethod(c,@selector(setName:)),"v","@");
 }
 static BOOL crAppend(UIViewController<CRPPage> *v,NSMutableArray *list){
  if(!NSThread.isMainThread||![list isKindOfClass:NSMutableArray.class]||list.count>256)return NO;
@@ -110,35 +113,60 @@ static id crSpecs(id self,SEL s){
 static BOOL crBind(Class c){
  if(!c||crOrig||!NSThread.isMainThread)return NO;
  Method own=class_getInstanceMethod(c,@selector(specifiers));
- if(!crABI(own,"@16@0:8")||own==class_getInstanceMethod(class_getSuperclass(c),@selector(specifiers)))return NO;
- if(!crABI(class_getInstanceMethod(c,@selector(applicationIdentifier)),"@16@0:8")||!crABI(class_getInstanceMethod(c,@selector(containerIdentifier)),"@16@0:8")||!crABI(class_getInstanceMethod(c,@selector(reloadSpecifier:animated:)),"v28@0:8@16B24"))return NO;
+ if(!crSig(own,"@",NULL)||own==class_getInstanceMethod(class_getSuperclass(c),@selector(specifiers)))return NO;
+ if(!crSig(class_getInstanceMethod(c,@selector(applicationIdentifier)),"@",NULL)||!crSig(class_getInstanceMethod(c,@selector(containerIdentifier)),"@",NULL)||!crSig(class_getInstanceMethod(c,@selector(reloadSpecifier:animated:)),"v","@B"))return NO;
  IMP imp=method_getImplementation(own);if(!imp||imp==(IMP)crSpecs)return NO;
  crOrig=(CRList)imp;method_setImplementation(own,(IMP)crSpecs);return YES;
 }
 #ifndef CR_LAB
-static NSString *const crPrefs64=@"96CFDE4C-ED2A-3CA1-95CA-23DD31F234F8";
-static NSString *const crPrefsE=@"FA77B9E8-30F1-30C9-9D45-8FB999880584";
-static void crTry(void){
- if(crOrig||!NSThread.isMainThread)return;
- Class c=objc_lookUpClass("CRPContainerConfigurationListController");
- const char *p=c?class_getImageName(c):NULL;if(!p||!strstr(p,"/CranePrefs.bundle/CranePrefs"))return;
+// 0.6.0: no CranePrefs UUID gate. Primary: the known controller class name
+// in the CranePrefs bundle image, validated by method signatures in
+// crBind. Fallback (class renamed in a future Crane): scan classes whose
+// image is the CranePrefs bundle for a UIViewController subclass with its
+// own -specifiers plus applicationIdentifier/containerIdentifier/
+// reloadSpecifier:animated:; bind only when exactly one candidate exists,
+// otherwise degrade (no settings row) rather than guess.
+static BOOL crPrefsImageLoaded(void){
  for(uint32_t i=0;i<_dyld_image_count();i++){
   const char *n=_dyld_get_image_name(i);
-  if(n&&!strcmp(p,n)&&crExact(_dyld_get_image_header(i),crPrefs64,crPrefsE)){crBind(c);return;}
+  if(n&&strstr(n,"/CranePrefs.bundle/"))return YES;
  }
+ return NO;
+}
+static void crTry(BOOL allowScan){
+ if(crOrig||!NSThread.isMainThread)return;
+ Class c=objc_lookUpClass("CRPContainerConfigurationListController");
+ const char *p=c?class_getImageName(c):NULL;
+ if(c&&p&&strstr(p,"/CranePrefs.bundle/")){crBind(c);return;}
+ if(!allowScan||!crPrefsImageLoaded())return;
+ unsigned int count=0;Class *list=objc_copyClassList(&count);
+ if(!list)return;
+ Class found=NULL;NSUInteger candidates=0;
+ for(unsigned int i=0;i<count;i++){
+  Class cls=list[i];
+  const char *img=class_getImageName(cls);
+  if(!img||!strstr(img,"/CranePrefs.bundle/"))continue;
+  if(![cls isSubclassOfClass:UIViewController.class])continue;
+  Method own=class_getInstanceMethod(cls,@selector(specifiers));
+  if(!crSig(own,"@",NULL)||own==class_getInstanceMethod(class_getSuperclass(cls),@selector(specifiers)))continue;
+  if(!crSig(class_getInstanceMethod(cls,@selector(applicationIdentifier)),"@",NULL))continue;
+  if(!crSig(class_getInstanceMethod(cls,@selector(containerIdentifier)),"@",NULL))continue;
+  if(!crSig(class_getInstanceMethod(cls,@selector(reloadSpecifier:animated:)),"v","@B"))continue;
+  found=cls;candidates++;
+  if(candidates>1)break;
+ }
+ free(list);
+ if(candidates==1)crBind(found);
 }
 static void crPrefsAdded(const struct mach_header *h,intptr_t slide){
- static const uint8_t a[]={0x96,0xcf,0xde,0x4c,0xed,0x2a,0x3c,0xa1,0x95,0xca,0x23,0xdd,0x31,0xf2,0x34,0xf8};
- static const uint8_t b[]={0xfa,0x77,0xb9,0xe8,0x30,0xf1,0x30,0xc9,0x9d,0x45,0x8f,0xb9,0x99,0x88,0x05,0x84};
- const uint8_t *u=crUUID(h);
- if(u&&(!memcmp(u,a,16)||!memcmp(u,b,16)))dispatch_async(dispatch_get_main_queue(),^{crTry();});
+ dispatch_async(dispatch_get_main_queue(),^{crTry(NO);});
 }
 __attribute__((constructor)) static void crPrefsStart(void){@autoreleasepool{
  if(![NSBundle.mainBundle.bundleIdentifier isEqual:@"com.apple.Preferences"])return;
  _dyld_register_func_for_add_image(crPrefsAdded);
  [[NSNotificationCenter defaultCenter] addObserverForName:NSBundleDidLoadNotification object:nil queue:nil usingBlock:^(NSNotification *n){
-  if([n.object isKindOfClass:NSBundle.class]&&[[n.object bundlePath] hasSuffix:@"/CranePrefs.bundle"]){if(NSThread.isMainThread)crTry();else dispatch_async(dispatch_get_main_queue(),^{crTry();});}
+  if([n.object isKindOfClass:NSBundle.class]&&[[n.object bundlePath] hasSuffix:@"/CranePrefs.bundle"]){if(NSThread.isMainThread)crTry(YES);else dispatch_async(dispatch_get_main_queue(),^{crTry(YES);});}
  }];
- if(NSThread.isMainThread)crTry();else dispatch_async(dispatch_get_main_queue(),^{crTry();});
+ if(NSThread.isMainThread)crTry(YES);else dispatch_async(dispatch_get_main_queue(),^{crTry(YES);});
 }}
 #endif
