@@ -134,6 +134,21 @@ static BOOL crImageRange(const struct mach_header *h,uintptr_t *base,uintptr_t *
 static BOOL crInRange(uintptr_t ptr,uintptr_t base,uintptr_t end){
  return base&&end>base&&ptr>=base&&ptr<end;
 }
+
+// 0.6.1: exit-fallback setting, shared by Preferences (writer) and
+// SpringBoard (reader) via a token file in the binding directory.
+// Values: "off" (default, absent file = off), "prev" (restore the CR-OUT
+// region recorded just before the container launch switch), or a single
+// region letter a..h (always fall back to that region).
+static BOOL crFallbackToken(NSString *s){
+ if([s isEqual:@"off"]||[s isEqual:@"prev"])return YES;
+ return [s length]==1&&[s characterAtIndex:0]>='a'&&[s characterAtIndex:0]<='h';
+}
+static NSString *crFallbackSetting(void){
+ int dir=crDir();if(dir<0)return @"off";
+ NSString *value=nil;CRState st=crReadAt(dir,@"fallback-setting",&value);close(dir);
+ return (st==CRPaired&&crFallbackToken(value))?value:@"off";
+}
 #ifdef CR_WRITER
 static BOOL crWrite(NSString *app,NSString *cid,NSString *old,NSString *newToken){
  if(geteuid()!=501||(newToken&&!crToken(newToken)))return NO;
@@ -153,6 +168,28 @@ static BOOL crWrite(NSString *app,NSString *cid,NSString *old,NSString *newToken
    if(!ok)unlinkat(d,tmp,0);
   }
  }else if(state==CRPaired)ok=unlinkat(d,dst,0)==0;
+ close(d);return ok;
+}
+
+static BOOL crWriteFallback(NSString *token){
+ if(geteuid()!=501||!crFallbackToken(token))return NO;
+#ifdef CR_ROOTHIDE
+ crEnsureBaseDir();
+#else
+ if(mkdir(CR_BASE.fileSystemRepresentation,0700)&&errno!=EEXIST)return NO;
+#endif
+ int d=crDir();if(d<0)return NO;
+ NSString *tmpName=[@"tmp-" stringByAppendingString:NSUUID.UUID.UUIDString];
+ const char *tmp=tmpName.fileSystemRepresentation;
+ int fd=openat(d,tmp,O_CREAT|O_EXCL|O_NOFOLLOW|O_WRONLY|O_CLOEXEC,0600);
+ BOOL ok=fd>=0;
+ if(ok){
+  const char *p=token.UTF8String;size_t n=strlen(p);
+  ok=write(fd,p,n)==(ssize_t)n&&!fsync(fd);
+  if(close(fd))ok=NO;
+  if(ok)ok=renameat(d,tmp,d,"fallback-setting")==0;
+  if(!ok)unlinkat(d,tmp,0);
+ }
  close(d);return ok;
 }
 #endif
