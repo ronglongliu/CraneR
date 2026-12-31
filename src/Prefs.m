@@ -24,11 +24,13 @@ static NSString *crTitle(CRState state,NSString *token){
 @interface CRRuleRows : NSObject
 @property(nonatomic,weak) UIViewController<CRPPage> *vc;
 @property(nonatomic,weak) NSArray *list;
-@property(nonatomic,weak) id<CRPS> nativeName, row, group;
+@property(nonatomic,weak) id<CRPS> nativeName, row, group, fbRow, defRow;
 @property(nonatomic,copy) NSString *app, *cid, *token;
 @property(nonatomic) CRState state;
 - (BOOL)live;
 - (void)edit;
+- (void)editFallback;
+- (void)editDefaults;
 @end
 @implementation CRRuleRows
 - (BOOL)live{
@@ -69,6 +71,102 @@ static NSString *crTitle(CRState state,NSString *token){
  [v presentViewController:a animated:YES completion:nil];
 }
 @end
+
+static NSString *crFallbackTitle(NSString *setting){
+ if([setting isEqual:@"prev"])return @"退出容器后回退：各规则组默认状态";
+ if([setting length]==1)return [NSString stringWithFormat:@"退出容器后回退：%@ 地区",setting];
+ return @"退出容器后回退：关";
+}
+@implementation CRRuleRows (CRFallback)
+- (void)editFallback{
+ UIViewController<CRPPage> *v=self.vc;
+ if(![self live]||!v.viewIfLoaded.window||v.presentedViewController||v.navigationController.topViewController!=v)return;
+ UIAlertController *a=[UIAlertController alertControllerWithTitle:@"退出容器后回退策略" message:@"全局设置（所有容器共用）。开启后，容器 App 被从任务中心上滑清理（进程退出）时，自动把被切换的每个 CR 规则组切回它自己对应的默认状态（不是统一 CR-OUT 默认）；切后台、锁屏、回桌面不回退，系统回收进程也不回退。默认关。" preferredStyle:UIAlertControllerStyleActionSheet];
+ NSArray *options=@[@[@"off",@"关（不回退）"],@[@"prev",@"回退到各规则组默认状态（启动前各自选中）"],@[@"a",@"全部组回退到 a · 日本"],@[@"b",@"全部组回退到 b · 美国"],@[@"c",@"全部组回退到 c · 香港"],@[@"d",@"全部组回退到 d · 台湾"],@[@"e",@"全部组回退到 e · 韩国"],@[@"f",@"全部组回退到 f · 新国"],@[@"g",@"全部组回退到 g · 全球手动"],@[@"h",@"全部组回退到 h · DIRECT"]];
+ NSString *current=crFallbackSetting();
+ __weak typeof(self) weakSelf=self;
+ for(NSArray *opt in options){
+  NSString *value=opt[0];
+  NSString *title=[value isEqual:current]?[opt[1] stringByAppendingString:@" ✓"]:opt[1];
+  [a addAction:[UIAlertAction actionWithTitle:title style:UIAlertActionStyleDefault handler:^(UIAlertAction *x){
+   CRRuleRows *r=weakSelf;if(!r)return;
+   if(!crWriteFallback(value)){dispatch_async(dispatch_get_main_queue(),^{[weakSelf notice:@"回退设置未保存，请重试。"];});return;}
+   [r.fbRow setName:crFallbackTitle(value)];
+   dispatch_async(dispatch_get_main_queue(),^{CRRuleRows *row=weakSelf;if([row live]&&row.vc.viewIfLoaded.window&&row.fbRow)[row.vc reloadSpecifier:row.fbRow animated:NO];});
+  }]];
+ }
+ [a addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
+ // iPad popover anchor; harmless on iPhone.
+ a.popoverPresentationController.sourceView=v.view;
+ a.popoverPresentationController.sourceRect=CGRectMake(v.view.bounds.size.width/2,v.view.bounds.size.height/2,1,1);
+ [v presentViewController:a animated:YES completion:nil];
+}
+@end
+
+static void crBridgePrefs(NSString *query,void (^completion)(NSDictionary *json)){
+ NSString *nonce=NSUUID.UUID.UUIDString;
+ NSString *url=[NSString stringWithFormat:@"https://cr-switch.loon/?%@&nonce=%@",query,nonce];
+ NSMutableURLRequest *req=[NSMutableURLRequest requestWithURL:[NSURL URLWithString:url]
+  cachePolicy:NSURLRequestReloadIgnoringLocalAndRemoteCacheData timeoutInterval:3];
+ NSURLSessionConfiguration *cfg=NSURLSessionConfiguration.ephemeralSessionConfiguration;
+ cfg.timeoutIntervalForRequest=3;cfg.timeoutIntervalForResource=3;cfg.waitsForConnectivity=NO;
+ NSURLSession *session=[NSURLSession sessionWithConfiguration:cfg];
+ [[session dataTaskWithRequest:req completionHandler:^(NSData *data,NSURLResponse *resp,NSError *err){
+  NSDictionary *json=nil;
+  if(!err&&data.length&&data.length<262144){
+   id parsed=[NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+   if([parsed isKindOfClass:NSDictionary.class]&&[parsed[@"ok"] isEqual:@YES]&&[parsed[@"nonce"] isEqual:nonce])json=parsed;
+  }
+  dispatch_async(dispatch_get_main_queue(),^{completion(json);});
+ }] resume];
+ [session finishTasksAndInvalidate];
+}
+@implementation CRRuleRows (CRDefaults)
+- (void)editDefaults{
+ UIViewController<CRPPage> *v=self.vc;
+ if(![self live]||!v.viewIfLoaded.window||v.presentedViewController||v.navigationController.topViewController!=v)return;
+ __weak typeof(self) weakSelf=self;
+ crFetchOptions(^(NSDictionary *data){
+  NSDictionary *opts=data?:crCurrentOptionData();
+  crBridgePrefs(@"defaults-table=1",^(NSDictionary *json){
+   CRRuleRows *r=weakSelf;UIViewController *vc=r.vc;
+   if(!r||![r live]||!vc.viewIfLoaded.window||vc.presentedViewController)return;
+   if(!json){[r notice:@"无法读取各组默认表，请确认 Loon 正在运行且 CR-Bridge 脚本已更新。"];return;}
+   NSDictionary *defaults=[json[@"groups"] isKindOfClass:NSDictionary.class]?json[@"groups"]:@{};
+   UIAlertController *a=[UIAlertController alertControllerWithTitle:@"各规则组默认状态" message:@"逐组设置每个 CR 规则组的默认地区。未绑定容器跟随与退出回退都以这张默认表为准。选项来自动态列表（CR-Bridge ?list=1）。" preferredStyle:UIAlertControllerStyleActionSheet];
+   for(NSDictionary *code in opts[@"codes"]){
+    NSString *group=code[@"group"]?:code[@"label"];
+    NSString *cur=defaults[group]?:@"-";
+    [a addAction:[UIAlertAction actionWithTitle:[NSString stringWithFormat:@"%@ · 默认 %@",group,cur]
+     style:UIAlertActionStyleDefault handler:^(UIAlertAction *x){
+      CRRuleRows *row=weakSelf;UIViewController *vc2=row.vc;
+      if(!row||![row live]||!vc2.viewIfLoaded.window)return;
+      UIAlertController *b=[UIAlertController alertControllerWithTitle:group message:@"选择该组默认地区" preferredStyle:UIAlertControllerStyleActionSheet];
+      for(NSDictionary *region in opts[@"regions"]){
+       NSString *letter=region[@"id"];
+       [b addAction:[UIAlertAction actionWithTitle:region[@"label"] style:UIAlertActionStyleDefault handler:^(UIAlertAction *y){
+        NSString *q=[NSString stringWithFormat:@"set-default-group=%@&value=%@",
+         [group stringByAddingPercentEncodingWithAllowedCharacters:NSCharacterSet.URLQueryAllowedCharacterSet],letter];
+        crBridgePrefs(q,^(NSDictionary *res){
+         CRRuleRows *row2=weakSelf;
+         if(row2)[row2 notice:res?[NSString stringWithFormat:@"%@ 默认已设为 %@",group,region[@"label"]]:@"默认设置保存失败，请确认 Loon 正在运行。"];
+        });
+       }]];
+      }
+      [b addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
+      b.popoverPresentationController.sourceView=vc2.view;
+      b.popoverPresentationController.sourceRect=CGRectMake(vc2.view.bounds.size.width/2,vc2.view.bounds.size.height/2,1,1);
+      [vc2 presentViewController:b animated:YES completion:nil];
+     }]];
+   }
+   [a addAction:[UIAlertAction actionWithTitle:@"完成" style:UIAlertActionStyleCancel handler:nil]];
+   a.popoverPresentationController.sourceView=vc.view;
+   a.popoverPresentationController.sourceRect=CGRectMake(vc.view.bounds.size.width/2,vc.view.bounds.size.height/2,1,1);
+   [vc presentViewController:a animated:YES completion:nil];
+  });
+ });
+}
+@end
 // 0.6.0: type-only signature checks (crSig), no frame offsets, so the
 // checks survive iOS/arch encoding differences. PSSpecifier is a public
 // Preferences framework class; its shape is not Crane-version specific.
@@ -80,7 +178,7 @@ static BOOL crAppend(UIViewController<CRPPage> *v,NSMutableArray *list){
  if(!NSThread.isMainThread||![list isKindOfClass:NSMutableArray.class]||list.count>256)return NO;
  CRRuleRows *old=objc_getAssociatedObject(v,&crAnchor);
  if(old.list==list&&[old live])return NO;
- if(old&&old.list==list){id row=old.row,group=old.group;if(row)[list removeObjectIdenticalTo:row];if(group)[list removeObjectIdenticalTo:group];}
+ if(old&&old.list==list){id row=old.row,group=old.group,fb=old.fbRow,def=old.defRow;if(row)[list removeObjectIdenticalTo:row];if(group)[list removeObjectIdenticalTo:group];if(fb)[list removeObjectIdenticalTo:fb];if(def)[list removeObjectIdenticalTo:def];}
  if(old)objc_setAssociatedObject(v,&crAnchor,nil,OBJC_ASSOCIATION_RETAIN_NONATOMIC);
  if(!list.count)return NO;
  Class<CRPS> c=(Class<CRPS>)NSClassFromString(@"PSSpecifier");if(!crCheckSpec(c))return NO;
@@ -98,9 +196,15 @@ static BOOL crAppend(UIViewController<CRPPage> *v,NSMutableArray *list){
  if(!group||!row)return NO;
  [group setProperty:@YES forKey:@"CRRuleMarker"];
  [group setProperty:@"桌面菜单启动容器前自动切换到该线路并等回执确认，失败不启动。" forKey:@"footerText"];
+ id<CRPS> fbRow=[c preferenceSpecifierNamed:crFallbackTitle(crFallbackSetting()) target:r set:NULL get:NULL detail:Nil cell:13 edit:Nil];
+ if(!fbRow)return NO;
+ [fbRow setButtonAction:@selector(editFallback)];r.fbRow=fbRow;
+ id<CRPS> defRow=[c preferenceSpecifierNamed:@"各规则组默认状态（逐组设置）" target:r set:NULL get:NULL detail:Nil cell:13 edit:Nil];
+ if(!defRow)return NO;
+ [defRow setButtonAction:@selector(editDefaults)];r.defRow=defRow;
  [row setButtonAction:@selector(edit)];r.row=row;r.group=group;
  objc_setAssociatedObject(v,&crAnchor,r,OBJC_ASSOCIATION_RETAIN_NONATOMIC);
- [list addObjectsFromArray:@[group,row]];return YES;
+ [list addObjectsFromArray:@[group,row,fbRow,defRow]];return YES;
 }
 
 typedef id (*CRList)(id,SEL);
