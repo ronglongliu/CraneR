@@ -215,7 +215,8 @@
     if (!plan) return reply(false, nonce, '', 'unknown label');
     if (typeof $config === 'undefined' || typeof $config.setSelectPolicy !== 'function' ||
         typeof $config.getSelectedPolicy !== 'function') return reply(false, nonce, '', 'no policy api');
-    var done = [];
+    var done = [], preGroups = {};
+    for (var pg2 in plan) preGroups[pg2] = $config.getSelectedPolicy(pg2) || '';
     for (var group in plan) {
       var want = plan[group];
       var old = $config.getSelectedPolicy(group);
@@ -227,7 +228,10 @@
         done.push([group, old]);
       }
     }
-    reply(true, nonce, $config.getSelectedPolicy('CR-OUT'), '');
+    // 0.6.2: receipt carries pre-switch snapshot, plugin needs no ?plan trip.
+    var rbody = JSON.stringify({ ok: true, nonce: nonce || '', groups: preGroups,
+      selected: $config.getSelectedPolicy('CR-OUT') || '', error: '' });
+    $done({ response: { status: 200, headers: { 'Content-Type': 'application/json' }, body: rbody } });
   } catch (e) {
     reply(false, '', '', 'exception');
   }
