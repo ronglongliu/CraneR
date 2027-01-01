@@ -162,7 +162,7 @@ static NSString *crPendingRoute;    // observer/setActive 补切 waiting on gate
 static void crAlert(NSString *message){
  dispatch_async(dispatch_get_main_queue(),^{
   @try{
-   if(crAlertWindow)return;
+   if(crAlertWindow){crAlertWindow.hidden=YES;crAlertWindow=nil;}
    UIWindow *window=[[UIWindow alloc]initWithFrame:UIScreen.mainScreen.bounds];
    window.windowLevel=UIWindowLevelAlert+1;
    window.backgroundColor=UIColor.clearColor;
@@ -183,7 +183,7 @@ static void crAlert(NSString *message){
 }
 // One bridge request. completion runs on the main queue exactly once
 // (watchdog in the caller covers a lost completion for the gate path).
-static void crBridge(NSString *query,NSString *routeHeader,void (^completion)(NSDictionary *json,NSError *err,NSInteger status)){
+static void crBridge(NSString *query,NSString *routeHeader,void (^completion)(NSDictionary *json,NSError *err,NSInteger status,NSString *bridgeError)){
  NSString *nonce=NSUUID.UUID.UUIDString;
  NSString *urlString=[NSString stringWithFormat:@"https://cr-switch.loon/?%@&nonce=%@",query,
   [nonce stringByAddingPercentEncodingWithAllowedCharacters:NSCharacterSet.URLQueryAllowedCharacterSet]];
@@ -201,13 +201,16 @@ static void crBridge(NSString *query,NSString *routeHeader,void (^completion)(NS
   session=[NSURLSession sessionWithConfiguration:cfg];
  });
  [[session dataTaskWithRequest:req completionHandler:^(NSData *data,NSURLResponse *resp,NSError *err){
-  NSDictionary *json=nil;
-  if(!err&&data.length&&data.length<4096){
+  NSDictionary *json=nil;NSString *bridgeError=nil;
+  if(!err&&data.length&&data.length<16384){
    id parsed=[NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
-   if([parsed isKindOfClass:NSDictionary.class]&&[parsed[@"ok"] isEqual:@YES]&&[parsed[@"nonce"] isEqual:nonce])json=parsed;
+   if([parsed isKindOfClass:NSDictionary.class]&&[parsed[@"nonce"] isEqual:nonce]){
+    if([parsed[@"ok"] isEqual:@YES])json=parsed;
+    else if([parsed[@"error"] isKindOfClass:NSString.class]&&[parsed[@"error"] length])bridgeError=parsed[@"error"];
+   }
   }
   NSInteger status=[resp isKindOfClass:NSHTTPURLResponse.class]?((NSHTTPURLResponse*)resp).statusCode:0;
-  dispatch_async(dispatch_get_main_queue(),^{completion(json,err,status);});
+  dispatch_async(dispatch_get_main_queue(),^{completion(json,err,status,bridgeError);});
  }] resume];
 }
 static void crSwitchOnly(NSString *label,NSString *why);
@@ -232,14 +235,14 @@ static void crSwitchOnly(NSString *label,NSString *why){
  crLog(@"补切 route=%@ (%@)",label,why);
  NSString *q=[NSString stringWithFormat:@"route=%@",
   [label stringByAddingPercentEncodingWithAllowedCharacters:NSCharacterSet.URLQueryAllowedCharacterSet]];
- crBridge(q,label,^(NSDictionary *json,NSError *err,NSInteger status){
+ crBridge(q,label,^(NSDictionary *json,NSError *err,NSInteger status,NSString *berr){
   if(gen!=crGateGen)return;
   crSwitching=NO;crGateGen++;
   if(json){crLastRoute=[label copy];crLastRouteTime=crTime();crLog(@"补切成功 route=%@",label);}
   else{
    crLog(@"补切失败 route=%@ err=%@ status=%ld",label,err.localizedDescription?:@"-",(long)status);
    if(crTime()-crLastNetAlert>60000000000ull){crLastNetAlert=crTime();
-    crAlert([NSString stringWithFormat:@"线路 %@ 补切未确认，容器可能已在错误线路上运行。请确认 Loon 正在运行。",label]);}
+    crAlert([NSString stringWithFormat:@"线路 %@ 补切未确认%@，容器可能已在错误线路上运行。请确认 Loon 正在运行。",label,berr?[NSString stringWithFormat:@"（%@）",berr]:@""]);}
   }
   crDrainPending();
  });
@@ -331,7 +334,7 @@ static void crFallbackSwitch(NSString *app,NSDictionary *watch,int attempt){
   if(crSwitching&&gen==crGateGen){crSwitching=NO;crGateGen++;crLog(@"回退看门狗超时 app=%@",app);crDrainPending();}
  });
  crLog(@"退出回退 app=%@ setting=%@ groups=%@",app,setting,groups?:@{});
- crBridge(query,nil,^(NSDictionary *json,NSError *err,NSInteger status){
+ crBridge(query,nil,^(NSDictionary *json,NSError *err,NSInteger status,NSString *berr){
   if(gen!=crGateGen)return;
   crSwitching=NO;crGateGen++;
   if(json){crLastRoute=nil;crLog(@"退出回退成功 app=%@ selected=%@",app,json[@"selected"]?:@"-");}
@@ -452,12 +455,12 @@ static void crFollowDefaults(NSString *app,NSString *cid,void (^launch)(void)){
   }
  });
  crLog(@"未绑定容器跟随各规则组默认状态 app=%@ cid=%@",app,cid);
- crBridge(@"defaults=1",nil,^(NSDictionary *json,NSError *err,NSInteger status){
+ crBridge(@"defaults=1",nil,^(NSDictionary *json,NSError *err,NSInteger status,NSString *berr){
   if(gen!=crGateGen)return;
   crSwitching=NO;crGateGen++;
   if(!json){
    crLog(@"各组默认恢复失败 err=%@ status=%ld，阻止启动",err.localizedDescription?:@"-",(long)status);
-   crAlert(@"无法恢复各规则组默认状态，未绑定容器未启动。请确认 Loon 正在运行且 CR-Bridge 脚本已更新，或在设置里手动绑定线路。");
+   crAlert([NSString stringWithFormat:@"无法恢复各规则组默认状态%@，未绑定容器未启动。请确认 Loon 正在运行且 CR-Bridge 脚本已更新，或在设置里手动绑定线路。",berr?[NSString stringWithFormat:@"（%@）",berr]:@""]);
    crDrainPending();return;
   }
   crLog(@"未绑定容器已跟随各组默认 groups=%@",json[@"groups"]?:@{});
@@ -492,16 +495,16 @@ static void crGateSwitch(NSString *app,NSString *cid,NSString *label,NSString *f
  crLog(@"桥接请求 route=%@",label);
  NSString *q=[NSString stringWithFormat:@"route=%@",
   [label stringByAddingPercentEncodingWithAllowedCharacters:NSCharacterSet.URLQueryAllowedCharacterSet]];
- crBridge(q,label,^(NSDictionary *json,NSError *err,NSInteger status){
+ crBridge(q,label,^(NSDictionary *json,NSError *err,NSInteger status,NSString *berr){
   if(gen!=crGateGen)return;
   crSwitching=NO;crGateGen++;
   BOOL ok=json!=nil;
-  crLog(@"桥接结果 ok=%d err=%@ status=%ld，%@",ok,err.localizedDescription?:@"-",(long)status,ok?@"放行启动":@"阻止启动");
+  crLog(@"桥接结果 ok=%d err=%@ status=%ld berr=%@，%@",ok,err.localizedDescription?:@"-",(long)status,berr?:@"-",ok?@"放行启动":@"阻止启动");
   if(ok){
    crLastRoute=[label copy];crLastRouteTime=crTime();crPendingRoute=nil;
    if(![fbSetting isEqual:@"off"])crRegisterWatch(app,cid,label,fbSetting,fbGroups?:([json[@"groups"] isKindOfClass:NSDictionary.class]?json[@"groups"]:nil));
    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,(int64_t)(0.05*NSEC_PER_SEC)),dispatch_get_main_queue(),^{launch();});
-  }else crAlert([NSString stringWithFormat:@"线路 %@ 切换未确认（Loon 未响应或回执不符），未启动容器。",label]);
+  }else crAlert([NSString stringWithFormat:@"线路 %@ 切换未确认%@，未启动容器。",label,berr?[NSString stringWithFormat:@"（%@）",berr]:berr?:@"（Loon 未响应或回执不符）"]);
   crDrainPending();
  });
 }
@@ -512,7 +515,7 @@ static id crWrapHandler(id handler,NSString *cid,NSString *explicitApp){
  // 0.6.2 prewarm: menu is on screen, user tap is imminent; warm the
  // bridge TLS/keep-alive now (throttled 20s) so the gate request reuses it.
  static uint64_t crWarmTime;
- if(crTime()-crWarmTime>20000000000ull){crWarmTime=crTime();crBridge(@"current=1",nil,^(NSDictionary *j,NSError *e,NSInteger st){});}
+ if(crTime()-crWarmTime>20000000000ull){crWarmTime=crTime();crBridge(@"current=1",nil,^(NSDictionary *j,NSError *e,NSInteger st,NSString *be){});}
  crLog(@"包装菜单 handler app=%@ cid=%@",app,canonical);
  void (^orig)(id)=[handler copy];
  return [^(id action){crGate(app,canonical,^{orig(action);});} copy];
@@ -968,7 +971,7 @@ static void crMenuImage(const struct mach_header *h,intptr_t slide){
 }
 __attribute__((constructor)) static void crMenuStart(void){@autoreleasepool{
  if(![NSBundle.mainBundle.bundleIdentifier isEqual:@"com.apple.springboard"])return;
- crLog(@"ZZCraneRuleMenu dylib 已加载 0.6.1");
+ crLog(@"ZZCraneRuleMenu dylib 已加载 0.6.3");
  _dyld_register_func_for_add_image(crMenuImage);
  dispatch_async(dispatch_get_main_queue(),^{crMenuBind();});
  // CraneSB/libcrane may load after us; image-add covers most cases, these
