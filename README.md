@@ -4,19 +4,13 @@
 
 > 把本仓库链接发给 Muse（或任何能操作手机 Loon MCP / SSH 的 AI），按 [DEPLOY.md](DEPLOY.md) 即可一键部署。
 
-## ⚠️ 注意：切换会改动规则的整体网络出口
-
-容器启动触发的不是单 App 的代理，而是**真实改动 Loon 策略组的选中**（CR-OUT 及绑定的 CR-* 规则组）。切换后，所有命中这些规则的流量——包括其他 App、Safari 网页访问——都会走新选中的出口，直到下一次切换。
-
-未绑定容器跟随每个 CR 规则组自己的默认状态（默认表在插件设置里逐组设置，桥接维护），不按 CR-OUT 当前选中统一绑定。
-
 ## 它解决什么问题
 
 Crane 可以给一个 App 建多个数据容器（多账号），但所有容器共用同一条网络线路。CraneR 让每个容器绑定自己的线路：
 
 - 容器 A 绑日本、容器 B 绑美国，点哪个容器，Loon 先切到对应地区再打开 App，第一个请求就是对的线路
 - 按规则分流：`google-a` 表示 Google 规则走日本；配置档 `ai_us` 表示 AI/OpenAI/Google 多组联动切美国
-未绑定容器跟随每个 CR 规则组自己的默认状态（默认表在插件设置里逐组设置，桥接维护），不按 CR-OUT 当前选中统一绑定。
+- 未绑定容器自动跟随当前默认状态并补绑（当前 CR-OUT 是哪个地区就绑哪个）
 - 切换没确认就不启动，绝不「以为切了其实没切」
 
 ## 架构
@@ -74,7 +68,7 @@ hostname = cr-switch.loon
 
 代号表：ai→CR-AI-meta-ai，twitter→CR-Twitter，appstore→CR-AppStore，openai→CR-OpenAI，tiktok→CR-TikTok，google→CR-Google，telegram→CR-Telegram，github→CR-GitHub，netflix→CR-Netflix，youtube→CR-Youtube，disney→CR-Disney，facebook→CR-Facebook，instagram→CR-Instagram，spotify→CR-Spotify，onedrive→CR-OneDrive，out→CR-OUT。
 
-选项查询：`https://cr-switch.loon/?list=1` 返回分级选项 JSON，插件菜单打开时拉取——改脚本代号/配置档，插件选项自动更新，不用更新 deb。各组默认表：`?defaults=1` 恢复各组默认、`?defaults-table=1` 读表、`?set-default-group=<组>&value=<字母>` 逐组设置（插件设置用）。
+选项查询：`https://cr-switch.loon/?list=1` 返回分级选项 JSON，插件菜单打开时拉取——改脚本代号/配置档，插件选项自动更新，不用更新 deb。当前状态查询：`?current=1` 返回 CR-OUT 当前选中对应的标识，未绑定容器自动补绑用。
 
 ## Crane 插件适配
 
@@ -88,7 +82,7 @@ hostname = cr-switch.loon
 - **精确守卫**：只对 Crane 1.3.18-2 的确切调用点（caller PC + block invoke 双匹配 + 镜像 UUID）动作，其它调用原样透传，不误伤系统菜单（分享菜单等）
 - **闸门在原 handler 之前**：切组确认后才执行原启动流程，生物识别等原流程不受影响；失败/超时弹窗且不启动
 - **分级选择菜单**：一级类型（不绑定/全局地区/按规则/配置档）→ 二级代号 → 三级地区，设置页与新增容器弹窗共用，选项动态拉取自桥接脚本，拉不到用内置列表兜底，无手动输入
-- **未绑定跟随各组默认**：未绑定容器启动时各 CR 规则组恢复到默认表状态后放行，不写入统一绑定
+- **未绑定自动补绑**：未绑定容器启动时读当前 CR-OUT 状态，自动绑为当前地区标识并走闸门
 - **弹窗独立窗口**呈现，不劫持 SpringBoard 呈现链（旧版曾与系统分享菜单冲突）；日志异步写、1MB 截断；闸门看门狗防锁死
 - **日志**：`/var/jb/var/mobile/Library/CraneRule/craneroute.log`，记录加载、守卫、点击、桥接、放行/阻止
 - 绑定文件存 `/var/jb/var/mobile/Library/CraneRule/`，0600，文件名是 app+容器 ID 的哈希
@@ -111,16 +105,9 @@ hostname = cr-switch.loon
 - 本仓库不含任何订阅链接、节点凭据、令牌、完整 Loon 配置；部署时只加增量片段
 - 改 Loon 配置前先备份；禁用/删除插件或规则前先分析影响
 
-## 0.6.1：退出回退与各组默认表
+## 0.6.3 变更
 
-- **各规则组默认状态**：插件设置（容器详情页「容器分流」组）里逐组设置每个 CR-* 规则组的默认地区，选项动态来自桥接 `?list=1`，分级点选不手输；默认表存桥接（Loon persistentStore），是未绑定跟随与退出回退的共同依据。首次未设置时以当时各组选中记录为默认；桥接 `?set-defaults=1` 可重新记录。
-- **未绑定容器**：启动时把每个 CR 规则组恢复到它自己的默认状态后放行，不再跟随 CR-OUT 当前选中、不写入统一绑定；恢复失败弹窗不启动。
-- **退出容器后回退策略**（设置项，默认关）：选项为关 / 回退到各规则组默认状态 / 全部组回退到指定地区 a–h。开启后，仅当容器 App 被从任务中心上滑清理（进程退出且任务中心可见或 5 秒内可见、或收到 SBApplication kill 调用）才回退被切换的组；切后台、锁屏、回桌面进程仍在，不回退；系统回收（jetsam）在任务中心关闭时退出也不回退。边界：任务中心打开时恰好崩溃/被回收与上滑清理在 SpringBoard 侧不可区分，也会回退（日志注明）。回退失败只记日志不弹窗。
-- 装 0.6.1 前先更新手机 Loon 脚本目录的 CR-Bridge.js（新增 plan/restore/defaults 接口），否则未绑定容器与回退会被阻止/失败。
-
-## 0.6.2 启动延迟优化
-
-- 桥接请求复用同一 NSURLSession（keep-alive/TLS 复用），菜单弹出时预热连接
-- 回执确认后固定等待 0.35s → 0.05s（回执已读回验证选中）
-- 退出回退快照并入切换回执，省一次 ?plan 往返
-- fail-closed 不变：切换确认成功才启动
+- 地区字母动态组员发现：桥接每次切换用 `$config.getSubPolicies` 读各 CR 组真实成员，按地区关键词匹配。把组员「日本策略」换成「日本故障转移」后，绑定 `a`/`ai-a` 自动切到新组员，各组可不一致，无需改脚本。
+- 组里没有对应地区组员时桥接明确报错（组名+地区+现有组员），插件弹窗说明并 fail-closed，不再无声阻止启动。
+- 插件解析桥接错误回执并显示在弹窗里；弹窗可替换旧弹窗，不再被残留弹窗吞掉。
+- 装包前先覆盖 Loon 脚本目录的 CR-Bridge.js 并重载 Loon 配置。
