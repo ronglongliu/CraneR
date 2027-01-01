@@ -1,46 +1,31 @@
-// CraneRoute bridge: intercept https://cr-switch.loon/ requests,
+// CraneRoute bridge 0.6.3: intercept https://cr-switch.loon/ requests,
 // switch Loon policy groups by route label / profile, reply receipt.
 // Label from X-CR-Route header or ?route= query; nonce from
 // X-CR-Nonce header or ?nonce= query. Request never leaves device.
 //
-// 策略代号表（代号 -> Loon 策略组，组名 = CR + 已有订阅规则名）：
-//   ai      -> CR-AI-meta-ai    twitter -> CR-Twitter
-//   appstore-> CR-AppStore      openai  -> CR-OpenAI
-//   tiktok  -> CR-TikTok        google  -> CR-Google
-//   telegram-> CR-Telegram      github  -> CR-GitHub
-//   netflix -> CR-Netflix       youtube -> CR-Youtube
-//   disney  -> CR-Disney        facebook-> CR-Facebook
-//   instagram-> CR-Instagram    spotify -> CR-Spotify
-//   onedrive-> CR-OneDrive      out     -> CR-OUT（全局兜底）
-// 对应订阅规则的 policy 已指向各自 CR 组，切换组即切换该规则线路。
+// 0.6.3 动态组员发现：地区字母不再硬编码组名。每次切换先用
+// $config.getSubPolicies(组) 读该 CR 组真实成员，按地区关键词匹配
+// （a=日本 b=美国 c=香港 d=台湾 e=韩国 f=新国/新加坡 g=全球 h=DIRECT），
+// 所以把组员「日本策略」换成「日本故障转移」后 a 自动切到新组员；
+// 各组可不一致（CR-AI 用日本故障转移、CR-OUT 仍用日本策略也行）。
+// 匹配不到明确报错（组名+地区），插件弹窗 fail-closed，不无声卡死。
 //
-// 地区字母：a=日本策略 b=美国策略 c=香港策略 d=台湾策略
-//           e=韩国策略 f=新国策略 g=全球手动 h=DIRECT
-//
-// 绑定值格式（容器绑定时填）：
-//   a..h          只切 CR-OUT（兼容旧绑定）
-//   <代号>-<字母> 切 CR-<规则名> 组 + CR-OUT 到该地区，如 google-a、openai-b
-//   profiles 里的配置档 ID：多组联动，见下方 profiles，可自行增删。
-//
-// 选项查询：GET https://cr-switch.loon/?list=1 返回 JSON 选项列表
-// {ok:true, options:[{id,label}...], codes, profiles, regions}。
-// 插件设置页/新增容器滚轮打开时拉取，改本脚本即更新插件选项；
-// 拉不到时插件用内置默认列表兜底。
-//
-// 退出回退快照：GET ?plan=<label>&nonce= 返回该 label 将切换的每个组
-// 当前选中 {ok,nonce,groups:{组名:选中名}}，即各规则组自己的默认状态。
-// 退出恢复：GET ?restore=<urlencode JSON {组名:选中名或地区字母}>&region=1
-// region=1 时值是地区字母 a..h；否则值是选中名。逐组恢复，失败回滚。
-//
-// 各组默认表：?defaults=1 把每个 CR-* 组恢复到它自己对应的默认状态
-// （默认表存 Loon persistentStore，首次调用以当前各组选中为默认记录；
-// ?set-defaults=1 重新记录当前各组选中为默认）。未绑定容器启动走这个，
-// 不再跟随 CR-OUT 当前选中统一绑定。
-// 当前默认查询 ?current=1 保留兼容旧版插件。
+// 代号表（代号 -> CR 组）：ai/twitter/appstore/openai/tiktok/google/
+// telegram/github/netflix/youtube/disney/facebook/instagram/spotify/
+// onedrive/out(CR-OUT)。绑定格式 a..h、<代号>-<字母>、配置档 ID。
+// ?list=1 选项（地区名按 CR-OUT 真实成员动态生成）；?defaults=1 各组
+// 默认恢复；?set-default-group=&value=<字母>；?defaults-table=1；
+// ?restore=<JSON>&region=1；?current=1；?plan=<label>。
 (function () {
-  var single = {
-    a: '日本策略', b: '美国策略', c: '香港策略', d: '台湾策略',
-    e: '韩国策略', f: '新国策略', g: '全球手动', h: 'DIRECT'
+  var regions = {
+    a: { keys: ['日本'], fallback: '日本策略' },
+    b: { keys: ['美国'], fallback: '美国策略' },
+    c: { keys: ['香港'], fallback: '香港策略' },
+    d: { keys: ['台湾'], fallback: '台湾策略' },
+    e: { keys: ['韩国'], fallback: '韩国策略' },
+    f: { keys: ['新国', '新加坡'], fallback: '新国策略' },
+    g: { keys: ['全球'], fallback: '全球手动' },
+    h: { keys: ['DIRECT'], fallback: 'DIRECT' }
   };
   var codes = {
     ai: 'CR-AI-meta-ai', twitter: 'CR-Twitter', appstore: 'CR-AppStore',
@@ -50,189 +35,221 @@
     instagram: 'CR-Instagram', spotify: 'CR-Spotify', onedrive: 'CR-OneDrive',
     out: 'CR-OUT'
   };
-  // 多组联动配置档示例：一个容器同时定多条规则线路，按需改。
+  // 配置档：值是地区字母，逐组动态解析。
   var profiles = {
-    ai_us: { 'CR-AI-meta-ai': '美国策略', 'CR-OpenAI': '美国策略', 'CR-Google': '美国策略', 'CR-OUT': '美国策略' },
-    ai_jp: { 'CR-AI-meta-ai': '日本策略', 'CR-OpenAI': '日本策略', 'CR-Google': '日本策略', 'CR-OUT': '日本策略' },
-    media_sg: { 'CR-Netflix': '新国策略', 'CR-Youtube': '新国策略', 'CR-Disney': '新国策略', 'CR-OUT': '新国策略' },
-    social_sg: { 'CR-Twitter': '新国策略', 'CR-Telegram': '新国策略', 'CR-Facebook': '新国策略', 'CR-Instagram': '日本策略', 'CR-OUT': '新国策略' }
+    ai_us: { 'CR-AI-meta-ai': 'b', 'CR-OpenAI': 'b', 'CR-Google': 'b', 'CR-OUT': 'b' },
+    ai_jp: { 'CR-AI-meta-ai': 'a', 'CR-OpenAI': 'a', 'CR-Google': 'a', 'CR-OUT': 'a' },
+    media_sg: { 'CR-Netflix': 'f', 'CR-Youtube': 'f', 'CR-Disney': 'f', 'CR-OUT': 'f' },
+    social_sg: { 'CR-Twitter': 'f', 'CR-Telegram': 'f', 'CR-Facebook': 'f', 'CR-Instagram': 'a', 'CR-OUT': 'f' }
   };
-  function reply(ok, nonce, selected, error) {
-    var body = JSON.stringify({ ok: ok, nonce: nonce || '', selected: selected || '', error: error || '' });
-    $done({ response: { status: ok ? 200 : 400, headers: { 'Content-Type': 'application/json' }, body: body } });
+  var url = ($request && $request.url) || '';
+  var headers = ($request && $request.headers) || {};
+  function header(name) {
+    for (var k in headers) if (k.toLowerCase() === name) return headers[k];
+    return '';
   }
-  try {
-    var url = ($request && $request.url) || '';
-    var headers = ($request && $request.headers) || {};
-    function header(name) {
-      for (var k in headers) if (k.toLowerCase() === name) return headers[k];
-      return '';
+  function query(name) {
+    var m = url.match(new RegExp('[?&]' + name + '=([^&]*)'));
+    return m ? decodeURIComponent(m[1]) : '';
+  }
+  var label = header('x-cr-route') || query('route');
+  var nonce = header('x-cr-nonce') || query('nonce');
+  function reply(ok, selected, error, extra) {
+    var body = { ok: ok, nonce: nonce || '', selected: selected || '', error: error || '' };
+    if (extra) for (var k in extra) body[k] = extra[k];
+    $done({ response: { status: ok ? 200 : 400,
+      headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) } });
+  }
+  function hasApi() {
+    return typeof $config !== 'undefined' &&
+      typeof $config.getSelectedPolicy === 'function' &&
+      typeof $config.setSelectPolicy === 'function';
+  }
+  function letterOfName(name) {
+    if (!name) return '';
+    for (var l in regions) {
+      if (name === regions[l].fallback) return l;
+      for (var i = 0; i < regions[l].keys.length; i++)
+        if (name.indexOf(regions[l].keys[i]) >= 0) return l;
     }
-    function query(name) {
-      var m = url.match(new RegExp('[?&]' + name + '=([^&]*)'));
-      return m ? decodeURIComponent(m[1]) : '';
-    }
-    var label = header('x-cr-route') || query('route');
-    var nonce = header('x-cr-nonce') || query('nonce');
-    if (query('list')) {
-      // Hierarchical picker data: type -> code/profile -> region.
-      var regions = [], codeList = [], profileList = [];
-      for (var s in single) regions.push({ id: s, label: s + ' · ' + single[s] });
-      for (var c in codes) codeList.push({ id: c, label: c + ' · ' + codes[c], group: codes[c] });
-      for (var p in profiles) {
-        var parts = [];
-        for (var g in profiles[p]) parts.push(g + '=' + profiles[p][g]);
-        profileList.push({ id: p, label: p + ' · ' + parts.join(' ') });
+    return '';
+  }
+  // Fetch real members for each group; cb({group:[names]}). Falls back to
+  // empty lists when getSubPolicies is unavailable (old Loon), in which
+  // case resolution uses the fallback names as before.
+  function fetchMembers(groups, cb) {
+    var out = {}, idx = 0;
+    function next() {
+      if (idx >= groups.length) return cb(out);
+      var g = groups[idx++];
+      if (typeof $config === 'undefined' || typeof $config.getSubPolicies !== 'function') {
+        out[g] = []; return next();
       }
-      var body = JSON.stringify({ ok: true,
-        types: ['不绑定', '全局地区', '按规则', '配置档'],
-        regions: regions, codes: codeList, profiles: profileList });
-      return $done({ response: { status: 200,
-        headers: { 'Content-Type': 'application/json' }, body: body } });
-    }
-    if (query('current')) {
-      var selected = '', current = '';
-      if (typeof $config !== 'undefined' && typeof $config.getSelectedPolicy === 'function')
-        selected = $config.getSelectedPolicy('CR-OUT') || '';
-      for (var s2 in single) if (single[s2] === selected) current = s2;
-      var cbody = JSON.stringify({ ok: !!current, nonce: nonce || '',
-        current: current, selected: selected,
-        error: current ? '' : (selected ? 'unknown current: ' + selected : 'no policy api') });
-      return $done({ response: { status: current ? 200 : 400,
-        headers: { 'Content-Type': 'application/json' }, body: cbody } });
-    }
-
-
-    function defaultsStore(read, value) {
+      var called = false;
       try {
-        if (typeof $persistentStore === 'undefined') return null;
-        if (read) { var raw = $persistentStore.read('cr_group_defaults'); return raw ? JSON.parse(raw) : null; }
-        $persistentStore.write(JSON.stringify(value), 'cr_group_defaults'); return value;
-      } catch (e) { return null; }
-    }
-    if (query('defaults') || query('set-defaults') || query('defaults-table') || query('set-default-group')) {
-      if (typeof $config === 'undefined' || typeof $config.getSelectedPolicy !== 'function' ||
-          typeof $config.setSelectPolicy !== 'function') return reply(false, nonce, '', 'no policy api');
-      var allGroups = [];
-      for (var dc in codes) if (allGroups.indexOf(codes[dc]) < 0) allGroups.push(codes[dc]);
-      var defaults = query('set-defaults') ? null : defaultsStore(true);
-      if (query('set-default-group')) {
-        var sg = query('set-default-group'), sv = single[query('value')];
-        if (allGroups.indexOf(sg) < 0 || !sv) return reply(false, nonce, '', 'bad group/value');
-        if (!defaults) { defaults = {}; for (var i4 = 0; i4 < allGroups.length; i4++) defaults[allGroups[i4]] = $config.getSelectedPolicy(allGroups[i4]) || ''; }
-        defaults[sg] = sv; defaultsStore(false, defaults);
-        var sbody = JSON.stringify({ ok: true, nonce: nonce || '', groups: defaults, selected: $config.getSelectedPolicy('CR-OUT') || '', error: '' });
-        return $done({ response: { status: 200, headers: { 'Content-Type': 'application/json' }, body: sbody } });
-      }
-      if (!defaults) {
-        defaults = {};
-        for (var i3 = 0; i3 < allGroups.length; i3++) defaults[allGroups[i3]] = $config.getSelectedPolicy(allGroups[i3]) || '';
-        defaultsStore(false, defaults);
-      }
-      if (query('defaults-table')) {
-        var tbody = JSON.stringify({ ok: true, nonce: nonce || '', groups: defaults, selected: $config.getSelectedPolicy('CR-OUT') || '', error: '' });
-        return $done({ response: { status: 200, headers: { 'Content-Type': 'application/json' }, body: tbody } });
-      }
-      var onlyGroups = query('groups') ? query('groups').split(',') : null;
-      var validNames2 = {};
-      for (var vs2 in single) validNames2[single[vs2]] = true;
-      var done3 = [];
-      for (var dg in defaults) {
-        if (allGroups.indexOf(dg) < 0 || !validNames2[defaults[dg]]) continue;
-        if (onlyGroups && onlyGroups.indexOf(dg) < 0) continue;
-        var old3 = $config.getSelectedPolicy(dg);
-        if (old3 !== defaults[dg]) {
-          if ($config.setSelectPolicy(dg, defaults[dg]) !== true || $config.getSelectedPolicy(dg) !== defaults[dg]) {
-            for (var j3 = done3.length - 1; j3 >= 0; j3--) $config.setSelectPolicy(done3[j3][0], done3[j3][1]);
-            return reply(false, nonce, $config.getSelectedPolicy('CR-OUT'), 'defaults restore failed: ' + dg);
+        $config.getSubPolicies(g, function (text) {
+          if (called) return; called = true;
+          var arr = [];
+          try { arr = typeof text === 'string' ? JSON.parse(text) : text; } catch (e) { arr = []; }
+          if (!arr || typeof arr.length !== 'number') arr = [];
+          var names = [];
+          for (var i = 0; i < arr.length; i++) {
+            var it = arr[i];
+            names.push(typeof it === 'string' ? it : (it && (it.name || it.policy || it.title)) || '');
           }
-          done3.push([dg, old3]);
+          out[g] = names.filter(function (n) { return !!n; });
+          next();
+        });
+      } catch (e) { out[g] = []; next(); }
+    }
+    next();
+  }
+  // Resolve one wanted value (letter or explicit name) inside a group.
+  function resolve(members, want) {
+    var letter = regions[want] ? want : letterOfName(want);
+    if (!members || !members.length)
+      return regions[want] ? regions[want].fallback : want;
+    if (members.indexOf(want) >= 0) return want;
+    if (letter && members.indexOf(regions[letter].fallback) >= 0)
+      return regions[letter].fallback;
+    if (letter) {
+      for (var i = 0; i < members.length; i++)
+        if (letterOfName(members[i]) === letter) return members[i];
+    }
+    return null;
+  }
+  // Switch {group: letterOrName}; cb(ok, error, preGroups).
+  function switchPlan(plan, cb) {
+    var groups = Object.keys(plan);
+    fetchMembers(groups, function (members) {
+      var want = {}, pre = {};
+      for (var i = 0; i < groups.length; i++) {
+        var g = groups[i];
+        pre[g] = $config.getSelectedPolicy(g) || '';
+        var r = resolve(members[g], plan[g]);
+        if (!r) return cb(false, g + ' 里没有「' +
+          (regions[plan[g]] ? regions[plan[g]].keys[0] : plan[g]) +
+          '」地区组员（现有：' + (members[g].join('/') || '无') + '），请在 Loon 里给该组加回对应地区组员或改绑定', pre);
+        want[g] = r;
+      }
+      var done = [];
+      for (var j = 0; j < groups.length; j++) {
+        var gg = groups[j];
+        if (pre[gg] !== want[gg]) {
+          if ($config.setSelectPolicy(gg, want[gg]) !== true ||
+              $config.getSelectedPolicy(gg) !== want[gg]) {
+            for (var k = done.length - 1; k >= 0; k--)
+              $config.setSelectPolicy(done[k][0], done[k][1]);
+            return cb(false, 'switch failed: ' + gg + ' -> ' + want[gg], pre);
+          }
+          done.push([gg, pre[gg]]);
         }
       }
-      var dbody = JSON.stringify({ ok: true, nonce: nonce || '', groups: defaults,
-        selected: $config.getSelectedPolicy('CR-OUT') || '', error: '' });
-      return $done({ response: { status: 200, headers: { 'Content-Type': 'application/json' }, body: dbody } });
+      cb(true, '', pre);
+    });
+  }
+  function planFor(lbl) {
+    if (profiles[lbl]) return profiles[lbl];
+    if (regions[lbl]) { var p = {}; p['CR-OUT'] = lbl; return p; }
+    var m = lbl.match(/^([a-z]+)-([a-h])$/);
+    if (m && codes[m[1]]) {
+      var p2 = {}; p2[codes[m[1]]] = m[2]; p2['CR-OUT'] = m[2]; return p2;
     }
-    function planFor(lbl) {
-      var pl = profiles[lbl];
-      if (!pl && single[lbl]) { pl = {}; pl['CR-OUT'] = single[lbl]; }
-      if (!pl) {
-        var mm = lbl.match(/^([a-z]+)-([a-h])$/);
-        if (mm && codes[mm[1]]) { pl = {}; pl[codes[mm[1]]] = single[mm[2]]; pl['CR-OUT'] = single[mm[2]]; }
+    return null;
+  }
+  function defaultsStore(read, value) {
+    try {
+      if (typeof $persistentStore === 'undefined') return null;
+      if (read) { var raw = $persistentStore.read('cr_group_defaults'); return raw ? JSON.parse(raw) : null; }
+      $persistentStore.write(JSON.stringify(value), 'cr_group_defaults'); return value;
+    } catch (e) { return null; }
+  }
+  try {
+    if (query('list')) {
+      return fetchMembers(['CR-OUT'], function (members) {
+        var regionList = [], codeList = [], profileList = [];
+        for (var s in regions) {
+          var r = resolve(members['CR-OUT'], s);
+          regionList.push({ id: s, label: s + ' · ' + (r || regions[s].fallback + '（CR-OUT 无此组员）') });
+        }
+        for (var c in codes) codeList.push({ id: c, label: c + ' · ' + codes[c], group: codes[c] });
+        for (var p in profiles) {
+          var parts = [];
+          for (var g in profiles[p]) parts.push(g + '=' + regions[profiles[p][g]].fallback);
+          profileList.push({ id: p, label: p + ' · ' + parts.join(' ') });
+        }
+        $done({ response: { status: 200, headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ ok: true, types: ['不绑定', '全局地区', '按规则', '配置档'],
+            regions: regionList, codes: codeList, profiles: profileList }) } });
+      });
+    }
+    if (!hasApi()) return reply(false, '', 'no policy api');
+    if (query('current')) {
+      var selected = $config.getSelectedPolicy('CR-OUT') || '';
+      var current = letterOfName(selected);
+      return reply(!!current, selected,
+        current ? '' : 'unknown current: ' + selected, { current: current });
+    }
+    var allGroups = [];
+    for (var dc in codes) if (allGroups.indexOf(codes[dc]) < 0) allGroups.push(codes[dc]);
+    if (query('defaults') || query('set-defaults') || query('defaults-table') || query('set-default-group')) {
+      var defaults = query('set-defaults') ? null : defaultsStore(true);
+      if (!defaults) {
+        defaults = {};
+        for (var i3 = 0; i3 < allGroups.length; i3++)
+          defaults[allGroups[i3]] = $config.getSelectedPolicy(allGroups[i3]) || '';
+        defaultsStore(false, defaults);
       }
-      return pl;
+      if (query('set-default-group')) {
+        var sg = query('set-default-group'), sv = query('value');
+        if (allGroups.indexOf(sg) < 0 || !regions[sv])
+          return reply(false, '', 'bad group/value');
+        return fetchMembers([sg], function (members) {
+          var r = resolve(members[sg], sv);
+          if (!r) return reply(false, '', sg + ' 里没有「' + regions[sv].keys[0] + '」地区组员，默认未保存');
+          defaults[sg] = r; defaultsStore(false, defaults);
+          reply(true, $config.getSelectedPolicy('CR-OUT'), '', { groups: defaults });
+        });
+      }
+      if (query('defaults-table'))
+        return reply(true, $config.getSelectedPolicy('CR-OUT'), '', { groups: defaults });
+      var onlyGroups = query('groups') ? query('groups').split(',') : null;
+      var plan = {};
+      for (var dg in defaults) {
+        if (allGroups.indexOf(dg) < 0) continue;
+        if (onlyGroups && onlyGroups.indexOf(dg) < 0) continue;
+        if (!defaults[dg]) return reply(false, '', dg + ' 默认状态为空，请在插件设置里重选该组默认');
+        plan[dg] = defaults[dg];
+      }
+      return switchPlan(plan, function (ok, err) {
+        reply(ok, $config.getSelectedPolicy('CR-OUT'), err, { groups: defaults });
+      });
     }
     if (query('plan')) {
       var pplan = planFor(query('plan'));
-      if (!pplan) return reply(false, nonce, '', 'unknown label');
-      if (typeof $config === 'undefined' || typeof $config.getSelectedPolicy !== 'function')
-        return reply(false, nonce, '', 'no policy api');
+      if (!pplan) return reply(false, '', 'unknown label');
       var groups = {};
       for (var pg in pplan) groups[pg] = $config.getSelectedPolicy(pg) || '';
-      var pbody = JSON.stringify({ ok: true, nonce: nonce || '', groups: groups,
-        selected: $config.getSelectedPolicy('CR-OUT') || '', error: '' });
-      return $done({ response: { status: 200, headers: { 'Content-Type': 'application/json' }, body: pbody } });
+      return reply(true, $config.getSelectedPolicy('CR-OUT'), '', { groups: groups });
     }
     if (query('restore')) {
       var rplan;
-      try { rplan = JSON.parse(query('restore')); } catch (e) { return reply(false, nonce, '', 'bad restore'); }
-      if (!rplan || typeof rplan !== 'object') return reply(false, nonce, '', 'bad restore');
-      var validGroups = {}, validNames = {};
+      try { rplan = JSON.parse(query('restore')); } catch (e) { return reply(false, '', 'bad restore'); }
+      if (!rplan || typeof rplan !== 'object') return reply(false, '', 'bad restore');
+      var validGroups = {};
       for (var vc in codes) validGroups[codes[vc]] = true;
-      for (var vs in single) validNames[single[vs]] = true;
-      var want2 = {};
-      for (var rg in rplan) {
-        if (!validGroups[rg]) return reply(false, nonce, '', 'unknown group: ' + rg);
-        var rv = query('region') ? single[rplan[rg]] : rplan[rg];
-        if (!rv || !validNames[rv]) return reply(false, nonce, '', 'unknown selection: ' + rplan[rg]);
-        want2[rg] = rv;
-      }
-      if (typeof $config === 'undefined' || typeof $config.setSelectPolicy !== 'function' ||
-          typeof $config.getSelectedPolicy !== 'function') return reply(false, nonce, '', 'no policy api');
-      var done2 = [];
-      for (var wg in want2) {
-        var old2 = $config.getSelectedPolicy(wg);
-        if (old2 !== want2[wg]) {
-          if ($config.setSelectPolicy(wg, want2[wg]) !== true || $config.getSelectedPolicy(wg) !== want2[wg]) {
-            for (var j = done2.length - 1; j >= 0; j--) $config.setSelectPolicy(done2[j][0], done2[j][1]);
-            return reply(false, nonce, $config.getSelectedPolicy('CR-OUT'), 'restore failed: ' + wg);
-          }
-          done2.push([wg, old2]);
-        }
-      }
-      return reply(true, nonce, $config.getSelectedPolicy('CR-OUT'), '');
+      for (var rg in rplan)
+        if (!validGroups[rg]) return reply(false, '', 'unknown group: ' + rg);
+      return switchPlan(rplan, function (ok, err) {
+        reply(ok, $config.getSelectedPolicy('CR-OUT'), err);
+      });
     }
-    var plan = profiles[label];
-    if (!plan && single[label]) { plan = {}; plan['CR-OUT'] = single[label]; }
-    if (!plan) {
-      var m = label.match(/^([a-z]+)-([a-h])$/);
-      if (m && codes[m[1]]) {
-        plan = {};
-        plan[codes[m[1]]] = single[m[2]];
-        plan['CR-OUT'] = single[m[2]];
-      }
-    }
-    if (!plan) return reply(false, nonce, '', 'unknown label');
-    if (typeof $config === 'undefined' || typeof $config.setSelectPolicy !== 'function' ||
-        typeof $config.getSelectedPolicy !== 'function') return reply(false, nonce, '', 'no policy api');
-    var done = [], preGroups = {};
-    for (var pg2 in plan) preGroups[pg2] = $config.getSelectedPolicy(pg2) || '';
-    for (var group in plan) {
-      var want = plan[group];
-      var old = $config.getSelectedPolicy(group);
-      if (old !== want) {
-        if ($config.setSelectPolicy(group, want) !== true || $config.getSelectedPolicy(group) !== want) {
-          for (var i = done.length - 1; i >= 0; i--) $config.setSelectPolicy(done[i][0], done[i][1]);
-          return reply(false, nonce, $config.getSelectedPolicy('CR-OUT'), 'switch failed: ' + group);
-        }
-        done.push([group, old]);
-      }
-    }
-    // 0.6.2: receipt carries pre-switch snapshot, plugin needs no ?plan trip.
-    var rbody = JSON.stringify({ ok: true, nonce: nonce || '', groups: preGroups,
-      selected: $config.getSelectedPolicy('CR-OUT') || '', error: '' });
-    $done({ response: { status: 200, headers: { 'Content-Type': 'application/json' }, body: rbody } });
+    var plan2 = planFor(label);
+    if (!plan2) return reply(false, '', 'unknown label: ' + label);
+    return switchPlan(plan2, function (ok, err, pre) {
+      reply(ok, $config.getSelectedPolicy('CR-OUT'), err, { groups: pre });
+    });
   } catch (e) {
-    reply(false, '', '', 'exception');
+    reply(false, '', 'exception: ' + (e && e.message ? e.message : e));
   }
 }());
