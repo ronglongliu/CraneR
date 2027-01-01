@@ -191,9 +191,15 @@ static void crBridge(NSString *query,NSString *routeHeader,void (^completion)(NS
   cachePolicy:NSURLRequestReloadIgnoringLocalAndRemoteCacheData timeoutInterval:3];
  if(routeHeader)[req setValue:routeHeader forHTTPHeaderField:@"X-CR-Route"];
  [req setValue:nonce forHTTPHeaderField:@"X-CR-Nonce"];
- NSURLSessionConfiguration *cfg=NSURLSessionConfiguration.ephemeralSessionConfiguration;
- cfg.timeoutIntervalForRequest=3;cfg.timeoutIntervalForResource=3;cfg.waitsForConnectivity=NO;
- NSURLSession *session=[NSURLSession sessionWithConfiguration:cfg];
+ // 0.6.2: reuse one session so keep-alive/TLS resumption avoids a fresh
+ // handshake to the MITM bridge on every launch.
+ static NSURLSession *session;static dispatch_once_t once;
+ dispatch_once(&once,^{
+  NSURLSessionConfiguration *cfg=NSURLSessionConfiguration.ephemeralSessionConfiguration;
+  cfg.timeoutIntervalForRequest=3;cfg.timeoutIntervalForResource=3;cfg.waitsForConnectivity=NO;
+  cfg.HTTPMaximumConnectionsPerHost=2;
+  session=[NSURLSession sessionWithConfiguration:cfg];
+ });
  [[session dataTaskWithRequest:req completionHandler:^(NSData *data,NSURLResponse *resp,NSError *err){
   NSDictionary *json=nil;
   if(!err&&data.length&&data.length<4096){
@@ -203,7 +209,6 @@ static void crBridge(NSString *query,NSString *routeHeader,void (^completion)(NS
   NSInteger status=[resp isKindOfClass:NSHTTPURLResponse.class]?((NSHTTPURLResponse*)resp).statusCode:0;
   dispatch_async(dispatch_get_main_queue(),^{completion(json,err,status);});
  }] resume];
- [session finishTasksAndInvalidate];
 }
 static void crSwitchOnly(NSString *label,NSString *why);
 static void crDrainPending(void){
@@ -457,7 +462,7 @@ static void crFollowDefaults(NSString *app,NSString *cid,void (^launch)(void)){
   }
   crLog(@"未绑定容器已跟随各组默认 groups=%@",json[@"groups"]?:@{});
   crLastRoute=nil;
-  dispatch_after(dispatch_time(DISPATCH_TIME_NOW,(int64_t)(0.35*NSEC_PER_SEC)),dispatch_get_main_queue(),^{launch();});
+  dispatch_after(dispatch_time(DISPATCH_TIME_NOW,(int64_t)(0.05*NSEC_PER_SEC)),dispatch_get_main_queue(),^{launch();});
   crDrainPending();
  });
 }
@@ -468,31 +473,8 @@ static void crGate(NSString *app,NSString *cid,void (^launch)(void)){
  if(state!=CRPaired||!label){crLog(@"绑定不可读，阻止启动");crAlert(@"容器线路绑定不可读，未启动容器。");return;}
  if(crSwitching){crLog(@"切换进行中，拦截重复点击");crAlert(@"正在切换线路，请稍候再点。");return;}
  NSString *fbSetting=crFallbackSetting();
- if(![fbSetting isEqual:@"off"]){
-  // Snapshot each touched group's own pre-switch selection first; the
-  // snapshot is that group's default to restore on exit-fallback.
-  crSwitching=YES;
-  NSUInteger gen0=++crGateGen;
-  dispatch_after(dispatch_time(DISPATCH_TIME_NOW,(int64_t)(4.5*NSEC_PER_SEC)),dispatch_get_main_queue(),^{
-   if(crSwitching&&gen0==crGateGen){
-    crSwitching=NO;crGateGen++;
-    crLog(@"回退快照看门狗超时，复位闸门，阻止启动");
-    crAlert(@"线路切换超时，未启动容器。");
-    crDrainPending();
-   }
-  });
-  NSString *pq=[NSString stringWithFormat:@"plan=%@",
-   [label stringByAddingPercentEncodingWithAllowedCharacters:NSCharacterSet.URLQueryAllowedCharacterSet]];
-  crBridge(pq,label,^(NSDictionary *json,NSError *err,NSInteger status){
-   if(gen0!=crGateGen)return;
-   crSwitching=NO;crGateGen++;
-   NSDictionary *groups=[json[@"groups"] isKindOfClass:NSDictionary.class]?json[@"groups"]:nil;
-   if(groups)crLog(@"回退快照（各组默认）label=%@ groups=%@",label,groups);
-   else crLog(@"回退快照失败 label=%@ err=%@ status=%ld，继续切换（退出时可能无法回退）",label,err.localizedDescription?:@"-",(long)status);
-   crGateSwitch(app,cid,label,fbSetting,groups,launch);
-  });
-  return;
- }
+ // 0.6.2: no separate ?plan round trip; bridge returns pre-switch
+ // group snapshot in the route receipt itself.
  crGateSwitch(app,cid,label,fbSetting,nil,launch);
 }
 static void crGateSwitch(NSString *app,NSString *cid,NSString *label,NSString *fbSetting,NSDictionary *fbGroups,void (^launch)(void)){
@@ -517,8 +499,8 @@ static void crGateSwitch(NSString *app,NSString *cid,NSString *label,NSString *f
   crLog(@"桥接结果 ok=%d err=%@ status=%ld，%@",ok,err.localizedDescription?:@"-",(long)status,ok?@"放行启动":@"阻止启动");
   if(ok){
    crLastRoute=[label copy];crLastRouteTime=crTime();crPendingRoute=nil;
-   if(![fbSetting isEqual:@"off"])crRegisterWatch(app,cid,label,fbSetting,fbGroups);
-   dispatch_after(dispatch_time(DISPATCH_TIME_NOW,(int64_t)(0.35*NSEC_PER_SEC)),dispatch_get_main_queue(),^{launch();});
+   if(![fbSetting isEqual:@"off"])crRegisterWatch(app,cid,label,fbSetting,fbGroups?:([json[@"groups"] isKindOfClass:NSDictionary.class]?json[@"groups"]:nil));
+   dispatch_after(dispatch_time(DISPATCH_TIME_NOW,(int64_t)(0.05*NSEC_PER_SEC)),dispatch_get_main_queue(),^{launch();});
   }else crAlert([NSString stringWithFormat:@"线路 %@ 切换未确认（Loon 未响应或回执不符），未启动容器。",label]);
   crDrainPending();
  });
@@ -527,6 +509,10 @@ static id crWrapHandler(id handler,NSString *cid,NSString *explicitApp){
  NSString *canonical=crRowCID(cid,explicitApp);
  if(!canonical||!handler)return handler;
  NSString *app=[(explicitApp?:crMenuApp) copy];
+ // 0.6.2 prewarm: menu is on screen, user tap is imminent; warm the
+ // bridge TLS/keep-alive now (throttled 20s) so the gate request reuses it.
+ static uint64_t crWarmTime;
+ if(crTime()-crWarmTime>20000000000ull){crWarmTime=crTime();crBridge(@"current=1",nil,^(NSDictionary *j,NSError *e,NSInteger st){});}
  crLog(@"包装菜单 handler app=%@ cid=%@",app,canonical);
  void (^orig)(id)=[handler copy];
  return [^(id action){crGate(app,canonical,^{orig(action);});} copy];
