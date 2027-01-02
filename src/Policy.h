@@ -149,6 +149,16 @@ static NSString *crFallbackSetting(void){
  NSString *value=nil;CRState st=crReadAt(dir,@"fallback-setting",&value);close(dir);
  return (st==CRPaired&&crFallbackToken(value))?value:@"off";
 }
+// 0.6.4: "连带切换 CR-OUT" switch, same token-file mechanism.
+// Absent/invalid file = ON (legacy behaviour: codename-letter bindings
+// also switch CR-OUT). "off" = codename-letter bindings switch only
+// their CR group. Pure-letter, profile, defaults-restore and exit
+// fallback behaviour is unaffected.
+static BOOL crOutLinkSetting(void){
+ int dir=crDir();if(dir<0)return YES;
+ NSString *value=nil;CRState st=crReadAt(dir,@"outlink-setting",&value);close(dir);
+ return !(st==CRPaired&&[value isEqual:@"off"]);
+}
 #ifdef CR_WRITER
 static BOOL crWrite(NSString *app,NSString *cid,NSString *old,NSString *newToken){
  if(geteuid()!=501||(newToken&&!crToken(newToken)))return NO;
@@ -188,6 +198,28 @@ static BOOL crWriteFallback(NSString *token){
   ok=write(fd,p,n)==(ssize_t)n&&!fsync(fd);
   if(close(fd))ok=NO;
   if(ok)ok=renameat(d,tmp,d,"fallback-setting")==0;
+  if(!ok)unlinkat(d,tmp,0);
+ }
+ close(d);return ok;
+}
+
+static BOOL crWriteOutLink(BOOL on){
+ if(geteuid()!=501)return NO;
+#ifdef CR_ROOTHIDE
+ crEnsureBaseDir();
+#else
+ if(mkdir(CR_BASE.fileSystemRepresentation,0700)&&errno!=EEXIST)return NO;
+#endif
+ int d=crDir();if(d<0)return NO;
+ NSString *tmpName=[@"tmp-" stringByAppendingString:NSUUID.UUID.UUIDString];
+ const char *tmp=tmpName.fileSystemRepresentation;
+ int fd=openat(d,tmp,O_CREAT|O_EXCL|O_NOFOLLOW|O_WRONLY|O_CLOEXEC,0600);
+ BOOL ok=fd>=0;
+ if(ok){
+  const char *p=on?"on":"off";size_t n=strlen(p);
+  ok=write(fd,p,n)==(ssize_t)n&&!fsync(fd);
+  if(close(fd))ok=NO;
+  if(ok)ok=renameat(d,tmp,d,"outlink-setting")==0;
   if(!ok)unlinkat(d,tmp,0);
  }
  close(d);return ok;
