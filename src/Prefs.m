@@ -24,13 +24,14 @@ static NSString *crTitle(CRState state,NSString *token){
 @interface CRRuleRows : NSObject
 @property(nonatomic,weak) UIViewController<CRPPage> *vc;
 @property(nonatomic,weak) NSArray *list;
-@property(nonatomic,weak) id<CRPS> nativeName, row, group, fbRow, defRow;
+@property(nonatomic,weak) id<CRPS> nativeName, row, group, fbRow, defRow, outRow;
 @property(nonatomic,copy) NSString *app, *cid, *token;
 @property(nonatomic) CRState state;
 - (BOOL)live;
 - (void)edit;
 - (void)editFallback;
 - (void)editDefaults;
+- (void)editOutLink;
 @end
 @implementation CRRuleRows
 - (BOOL)live{
@@ -47,7 +48,7 @@ static NSString *crTitle(CRState state,NSString *token){
  UIViewController<CRPPage> *v=self.vc;
  if(![self live]||!v.viewIfLoaded.window||v.presentedViewController||v.navigationController.topViewController!=v)return;
  if(self.state==CRUnknown){[self notice:@"标识文件无法读取，未覆盖。请重新打开容器详情。"];return;}
- UIAlertController *a=[UIAlertController alertControllerWithTitle:@"Loon 线路标识" message:@"分级选择：类型 → 代号/配置档 → 地区。选项随 CR-Bridge.js 更新。保存后，从桌面菜单启动该容器时会先切换 Loon 线路，切换失败不启动。" preferredStyle:UIAlertControllerStyleAlert];
+ UIAlertController *a=[UIAlertController alertControllerWithTitle:@"Loon 线路标识" message:@"分级选择：类型 → 代号/配置档 → 该组真实组员。每次打开都向 Loon 重新拉取最新策略组员。保存后，从桌面菜单启动该容器时会先切换 Loon 线路，切换失败不启动。" preferredStyle:UIAlertControllerStyleAlert];
  NSString *initial=self.token;
  __block CRRoutePicker *picker=nil;
  [a addTextFieldWithConfigurationHandler:^(UITextField *f){f.placeholder=@"代理策略（点选）";picker=crAttachRoutePicker(f,initial);}];
@@ -82,24 +83,34 @@ static NSString *crFallbackTitle(NSString *setting){
  UIViewController<CRPPage> *v=self.vc;
  if(![self live]||!v.viewIfLoaded.window||v.presentedViewController||v.navigationController.topViewController!=v)return;
  UIAlertController *a=[UIAlertController alertControllerWithTitle:@"退出容器后回退策略" message:@"全局设置（所有容器共用）。开启后，容器 App 被从任务中心上滑清理（进程退出）时，自动把被切换的每个 CR 规则组切回它自己对应的默认状态（不是统一 CR-OUT 默认）；切后台、锁屏、回桌面不回退，系统回收进程也不回退。默认关。" preferredStyle:UIAlertControllerStyleActionSheet];
- NSArray *options=@[@[@"off",@"关（不回退）"],@[@"prev",@"回退到各规则组默认状态（启动前各自选中）"],@[@"a",@"全部组回退到 a · 日本"],@[@"b",@"全部组回退到 b · 美国"],@[@"c",@"全部组回退到 c · 香港"],@[@"d",@"全部组回退到 d · 台湾"],@[@"e",@"全部组回退到 e · 韩国"],@[@"f",@"全部组回退到 f · 新国"],@[@"g",@"全部组回退到 g · 全球手动"],@[@"h",@"全部组回退到 h · DIRECT"]];
- NSString *current=crFallbackSetting();
  __weak typeof(self) weakSelf=self;
- for(NSArray *opt in options){
-  NSString *value=opt[0];
-  NSString *title=[value isEqual:current]?[opt[1] stringByAppendingString:@" ✓"]:opt[1];
-  [a addAction:[UIAlertAction actionWithTitle:title style:UIAlertActionStyleDefault handler:^(UIAlertAction *x){
-   CRRuleRows *r=weakSelf;if(!r)return;
-   if(!crWriteFallback(value)){dispatch_async(dispatch_get_main_queue(),^{[weakSelf notice:@"回退设置未保存，请重试。"];});return;}
-   [r.fbRow setName:crFallbackTitle(value)];
-   dispatch_async(dispatch_get_main_queue(),^{CRRuleRows *row=weakSelf;if([row live]&&row.vc.viewIfLoaded.window&&row.fbRow)[row.vc reloadSpecifier:row.fbRow animated:NO];});
-  }]];
- }
- [a addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
- // iPad popover anchor; harmless on iPhone.
- a.popoverPresentationController.sourceView=v.view;
- a.popoverPresentationController.sourceRect=CGRectMake(v.view.bounds.size.width/2,v.view.bounds.size.height/2,1,1);
- [v presentViewController:a animated:YES completion:nil];
+ crFetchOptions(^(NSDictionary *data){
+  CRRuleRows *r0=weakSelf;UIViewController *vc0=r0.vc;
+  if(!r0||![r0 live]||!vc0.viewIfLoaded.window||vc0.presentedViewController)return;
+  NSDictionary *opts=data?:crCurrentOptionData();
+  NSMutableArray *options=[NSMutableArray arrayWithObjects:
+   @[@"off",@"关（不回退）"],@[@"prev",@"回退到各规则组默认状态（启动前各自选中）"],nil];
+  for(NSDictionary *region in opts[@"regions"]){
+   NSString *letter=region[@"id"];
+   if([letter length]==1)
+    [options addObject:@[letter,[NSString stringWithFormat:@"全部组回退到 %@",region[@"label"]]]];
+  }
+  NSString *current=crFallbackSetting();
+  for(NSArray *opt in options){
+   NSString *value=opt[0];
+   NSString *title=[value isEqual:current]?[opt[1] stringByAppendingString:@" \u2713"]:opt[1];
+   [a addAction:[UIAlertAction actionWithTitle:title style:UIAlertActionStyleDefault handler:^(UIAlertAction *x){
+    CRRuleRows *r=weakSelf;if(!r)return;
+    if(!crWriteFallback(value)){dispatch_async(dispatch_get_main_queue(),^{[weakSelf notice:@"回退设置未保存，请重试。"];});return;}
+    [r.fbRow setName:crFallbackTitle(value)];
+    dispatch_async(dispatch_get_main_queue(),^{CRRuleRows *row=weakSelf;if([row live]&&row.vc.viewIfLoaded.window&&row.fbRow)[row.vc reloadSpecifier:row.fbRow animated:NO];});
+   }]];
+  }
+  [a addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
+  a.popoverPresentationController.sourceView=vc0.view;
+  a.popoverPresentationController.sourceRect=CGRectMake(vc0.view.bounds.size.width/2,vc0.view.bounds.size.height/2,1,1);
+  [vc0 presentViewController:a animated:YES completion:nil];
+ });
 }
 @end
 
@@ -121,6 +132,32 @@ static void crBridgePrefs(NSString *query,void (^completion)(NSDictionary *json)
  }] resume];
  [session finishTasksAndInvalidate];
 }
+static NSString *crOutLinkTitle(BOOL on){
+ return on?@"连带切换 CR-OUT：开":@"连带切换 CR-OUT：关";
+}
+@implementation CRRuleRows (CROutLink)
+- (void)editOutLink{
+ UIViewController<CRPPage> *v=self.vc;
+ if(![self live]||!v.viewIfLoaded.window||v.presentedViewController||v.navigationController.topViewController!=v)return;
+ UIAlertController *a=[UIAlertController alertControllerWithTitle:@"连带切换 CR-OUT" message:@"全局设置（所有容器共用），默认开。开：按规则绑定（如 ai-b）同时切对应 CR 组和 CR-OUT，未被规则命中的流量也走同一地区。关：按规则绑定只切对应 CR 组，不动 CR-OUT。纯地区绑定（a–h）、配置档、未绑定恢复默认表、退出回退不受此开关影响。" preferredStyle:UIAlertControllerStyleActionSheet];
+ BOOL current=crOutLinkSetting();
+ __weak typeof(self) weakSelf=self;
+ for(NSNumber *num in @[@YES,@NO]){
+  BOOL on=num.boolValue;
+  NSString *title=[(on?@"开（连带切 CR-OUT）":@"关（只切对应 CR 组）") stringByAppendingString:on==current?@" \u2713":@""];
+  [a addAction:[UIAlertAction actionWithTitle:title style:UIAlertActionStyleDefault handler:^(UIAlertAction *x){
+   CRRuleRows *r=weakSelf;if(!r)return;
+   if(!crWriteOutLink(on)){dispatch_async(dispatch_get_main_queue(),^{[weakSelf notice:@"连带切换设置未保存，请重试。"];});return;}
+   [r.outRow setName:crOutLinkTitle(on)];
+   dispatch_async(dispatch_get_main_queue(),^{CRRuleRows *row=weakSelf;if([row live]&&row.vc.viewIfLoaded.window&&row.outRow)[row.vc reloadSpecifier:row.outRow animated:NO];});
+  }]];
+ }
+ [a addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
+ a.popoverPresentationController.sourceView=v.view;
+ a.popoverPresentationController.sourceRect=CGRectMake(v.view.bounds.size.width/2,v.view.bounds.size.height/2,1,1);
+ [v presentViewController:a animated:YES completion:nil];
+}
+@end
 @implementation CRRuleRows (CRDefaults)
 - (void)editDefaults{
  UIViewController<CRPPage> *v=self.vc;
@@ -141,8 +178,9 @@ static void crBridgePrefs(NSString *query,void (^completion)(NSDictionary *json)
      style:UIAlertActionStyleDefault handler:^(UIAlertAction *x){
       CRRuleRows *row=weakSelf;UIViewController *vc2=row.vc;
       if(!row||![row live]||!vc2.viewIfLoaded.window)return;
-      UIAlertController *b=[UIAlertController alertControllerWithTitle:group message:@"选择该组默认地区" preferredStyle:UIAlertControllerStyleActionSheet];
-      for(NSDictionary *region in opts[@"regions"]){
+      UIAlertController *b=[UIAlertController alertControllerWithTitle:group message:@"选择该组默认组员（Loon 当前真实成员）" preferredStyle:UIAlertControllerStyleActionSheet];
+      NSArray *groupMembers=[code[@"members"] isKindOfClass:NSArray.class]&&[code[@"members"] count]?code[@"members"]:opts[@"regions"];
+      for(NSDictionary *region in groupMembers){
        NSString *letter=region[@"id"];
        [b addAction:[UIAlertAction actionWithTitle:region[@"label"] style:UIAlertActionStyleDefault handler:^(UIAlertAction *y){
         NSString *q=[NSString stringWithFormat:@"set-default-group=%@&value=%@",
@@ -178,7 +216,7 @@ static BOOL crAppend(UIViewController<CRPPage> *v,NSMutableArray *list){
  if(!NSThread.isMainThread||![list isKindOfClass:NSMutableArray.class]||list.count>256)return NO;
  CRRuleRows *old=objc_getAssociatedObject(v,&crAnchor);
  if(old.list==list&&[old live])return NO;
- if(old&&old.list==list){id row=old.row,group=old.group,fb=old.fbRow,def=old.defRow;if(row)[list removeObjectIdenticalTo:row];if(group)[list removeObjectIdenticalTo:group];if(fb)[list removeObjectIdenticalTo:fb];if(def)[list removeObjectIdenticalTo:def];}
+ if(old&&old.list==list){id row=old.row,group=old.group,fb=old.fbRow,def=old.defRow,out=old.outRow;if(row)[list removeObjectIdenticalTo:row];if(group)[list removeObjectIdenticalTo:group];if(fb)[list removeObjectIdenticalTo:fb];if(def)[list removeObjectIdenticalTo:def];if(out)[list removeObjectIdenticalTo:out];}
  if(old)objc_setAssociatedObject(v,&crAnchor,nil,OBJC_ASSOCIATION_RETAIN_NONATOMIC);
  if(!list.count)return NO;
  Class<CRPS> c=(Class<CRPS>)NSClassFromString(@"PSSpecifier");if(!crCheckSpec(c))return NO;
@@ -202,9 +240,12 @@ static BOOL crAppend(UIViewController<CRPPage> *v,NSMutableArray *list){
  id<CRPS> defRow=[c preferenceSpecifierNamed:@"各规则组默认状态（逐组设置）" target:r set:NULL get:NULL detail:Nil cell:13 edit:Nil];
  if(!defRow)return NO;
  [defRow setButtonAction:@selector(editDefaults)];r.defRow=defRow;
+ id<CRPS> outRow=[c preferenceSpecifierNamed:crOutLinkTitle(crOutLinkSetting()) target:r set:NULL get:NULL detail:Nil cell:13 edit:Nil];
+ if(!outRow)return NO;
+ [outRow setButtonAction:@selector(editOutLink)];r.outRow=outRow;
  [row setButtonAction:@selector(edit)];r.row=row;r.group=group;
  objc_setAssociatedObject(v,&crAnchor,r,OBJC_ASSOCIATION_RETAIN_NONATOMIC);
- [list addObjectsFromArray:@[group,row,fbRow,defRow]];return YES;
+ [list addObjectsFromArray:@[group,row,outRow,fbRow,defRow]];return YES;
 }
 
 typedef id (*CRList)(id,SEL);
