@@ -1,4 +1,4 @@
-// CraneRoute bridge 0.6.3: intercept https://cr-switch.loon/ requests,
+// CraneRoute bridge 0.6.4: intercept https://cr-switch.loon/ requests,
 // switch Loon policy groups by route label / profile, reply receipt.
 // Label from X-CR-Route header or ?route= query; nonce from
 // X-CR-Nonce header or ?nonce= query. Request never leaves device.
@@ -13,7 +13,15 @@
 // 代号表（代号 -> CR 组）：ai/twitter/appstore/openai/tiktok/google/
 // telegram/github/netflix/youtube/disney/facebook/instagram/spotify/
 // onedrive/out(CR-OUT)。绑定格式 a..h、<代号>-<字母>、配置档 ID。
-// ?list=1 选项（地区名按 CR-OUT 真实成员动态生成）；?defaults=1 各组
+// 0.6.4 滚轮选项按组真实成员：?list=1 读全部 CR 组真实成员，
+// codes[].members 是该组实际组员（如 CR-AI 的日本故障转移/美国故障转移），
+// regions 是 CR-OUT 实际组员；插件每次打开滚轮都重新拉取不走缓存。
+// 成员标识：地区字母（该地区首选组员，兼容旧绑定 a/ai-a）、字母+序号
+// （同地区第 N 个组员，如 ai-b2=该组第 2 个美国组员）、x+位置
+// （无地区关键词的自定义组员）。旧绑定 a..h / <代号>-<字母> 不变。
+// 连带开关：插件传 &outlink=0 时 <代号>-<字母> 只切对应组不动 CR-OUT
+// （默认开/不传=连带，旧行为）；纯字母/配置档/默认表/回退不受影响。
+// ?list=1 选项；?defaults=1 各组
 // 默认恢复；?set-default-group=&value=<字母>；?defaults-table=1；
 // ?restore=<JSON>&region=1；?current=1；?plan=<label>。
 (function () {
@@ -78,17 +86,19 @@
   // empty lists when getSubPolicies is unavailable (old Loon), in which
   // case resolution uses the fallback names as before.
   function fetchMembers(groups, cb) {
-    var out = {}, idx = 0;
-    function next() {
-      if (idx >= groups.length) return cb(out);
-      var g = groups[idx++];
+    var out = {}, pending = groups.length;
+    if (!pending) return cb(out);
+    groups.forEach(function (g) {
       if (typeof $config === 'undefined' || typeof $config.getSubPolicies !== 'function') {
-        out[g] = []; return next();
+        out[g] = []; if (--pending === 0) cb(out); return;
       }
       var called = false;
+      function finish(names) {
+        if (called) return; called = true;
+        out[g] = names; if (--pending === 0) cb(out);
+      }
       try {
         $config.getSubPolicies(g, function (text) {
-          if (called) return; called = true;
           var arr = [];
           try { arr = typeof text === 'string' ? JSON.parse(text) : text; } catch (e) { arr = []; }
           if (!arr || typeof arr.length !== 'number') arr = [];
@@ -97,26 +107,66 @@
             var it = arr[i];
             names.push(typeof it === 'string' ? it : (it && (it.name || it.policy || it.title)) || '');
           }
-          out[g] = names.filter(function (n) { return !!n; });
-          next();
+          finish(names.filter(function (n) { return !!n; }));
         });
-      } catch (e) { out[g] = []; next(); }
-    }
-    next();
+      } catch (e) { finish([]); }
+    });
   }
-  // Resolve one wanted value (letter or explicit name) inside a group.
+  // Member spec -> name inside one group. Specs: plain letter (legacy:
+  // preferred/fallback member, else first keyword match), letter+N
+  // (Nth keyword match in member order), x+N (member at position N),
+  // or an explicit member name (defaults table / restore).
+  function resolveSpec(members, spec) {
+    if (!members || !members.length)
+      return regions[spec] ? regions[spec].fallback : null;
+    if (members.indexOf(spec) >= 0) return spec;
+    var m = String(spec).match(/^([a-hx])([0-9]*)$/);
+    if (!m) return null;
+    if (m[1] === 'x') {
+      var pos = parseInt(m[2], 10);
+      return pos >= 1 && pos <= members.length ? members[pos - 1] : null;
+    }
+    if (!m[2]) { // plain letter, legacy semantics
+      if (members.indexOf(regions[m[1]].fallback) >= 0)
+        return regions[m[1]].fallback;
+      for (var i = 0; i < members.length; i++)
+        if (letterOfName(members[i]) === m[1]) return members[i];
+      return null;
+    }
+    var nth = parseInt(m[2], 10), seen = 0;
+    for (var j = 0; j < members.length; j++)
+      if (letterOfName(members[j]) === m[1] && ++seen === nth)
+        return members[j];
+    return null;
+  }
+  // Real members -> picker options with stable specs (see above).
+  function memberOptions(members) {
+    var counts = {}, hasFallback = {}, firstOf = {};
+    members.forEach(function (n) {
+      var l = letterOfName(n);
+      if (!l) return;
+      counts[l] = (counts[l] || 0) + 1;
+      if (n === regions[l].fallback) hasFallback[l] = true;
+      if (!firstOf[l]) firstOf[l] = n;
+    });
+    var seen = {};
+    return members.map(function (n, idx) {
+      var l = letterOfName(n), id;
+      if (!l) id = 'x' + (idx + 1);
+      else {
+        seen[l] = (seen[l] || 0) + 1;
+        var plain = hasFallback[l] ? n === regions[l].fallback
+                                   : n === firstOf[l];
+        id = plain ? l : l + seen[l];
+      }
+      return { id: id, name: n, label: id + ' \u00b7 ' + n };
+    });
+  }
+  // Resolve one wanted value (spec or explicit name) inside a group.
   function resolve(members, want) {
-    var letter = regions[want] ? want : letterOfName(want);
     if (!members || !members.length)
       return regions[want] ? regions[want].fallback : want;
-    if (members.indexOf(want) >= 0) return want;
-    if (letter && members.indexOf(regions[letter].fallback) >= 0)
-      return regions[letter].fallback;
-    if (letter) {
-      for (var i = 0; i < members.length; i++)
-        if (letterOfName(members[i]) === letter) return members[i];
-    }
-    return null;
+    return resolveSpec(members, want);
   }
   // Switch {group: letterOrName}; cb(ok, error, preGroups).
   function switchPlan(plan, cb) {
@@ -148,12 +198,19 @@
       cb(true, '', pre);
     });
   }
-  function planFor(lbl) {
+  function planFor(lbl, outlink) {
     if (profiles[lbl]) return profiles[lbl];
-    if (regions[lbl]) { var p = {}; p['CR-OUT'] = lbl; return p; }
-    var m = lbl.match(/^([a-z]+)-([a-h])$/);
+    if (/^[a-hx][0-9]*$/.test(lbl)) { var p = {}; p['CR-OUT'] = lbl; return p; }
+    var m = lbl.match(/^([a-z]+)-([a-hx][0-9]*)$/);
     if (m && codes[m[1]]) {
-      var p2 = {}; p2[codes[m[1]]] = m[2]; p2['CR-OUT'] = m[2]; return p2;
+      // Rule group gets the exact member spec; CR-OUT follows the plain
+      // region letter (it may not have that group's extra member).
+      var p2 = {}; p2[codes[m[1]]] = m[2];
+      // xN (custom member, no region) leaves CR-OUT untouched, as does
+      // outlink=0 (plugin setting 连带切换 CR-OUT off, default on).
+      if (m[2].charAt(0) !== 'x' && codes[m[1]] !== 'CR-OUT' && outlink !== '0')
+        p2['CR-OUT'] = m[2].charAt(0);
+      return p2;
     }
     return null;
   }
@@ -166,20 +223,32 @@
   }
   try {
     if (query('list')) {
-      return fetchMembers(['CR-OUT'], function (members) {
-        var regionList = [], codeList = [], profileList = [];
-        for (var s in regions) {
-          var r = resolve(members['CR-OUT'], s);
-          regionList.push({ id: s, label: s + ' · ' + (r || regions[s].fallback + '（CR-OUT 无此组员）') });
+      var listGroups = [];
+      for (var lc in codes) if (listGroups.indexOf(codes[lc]) < 0) listGroups.push(codes[lc]);
+      return fetchMembers(listGroups, function (members) {
+        var outMembers = members['CR-OUT'] || [];
+        var regionList = outMembers.length ? memberOptions(outMembers) : [];
+        if (!regionList.length)
+          for (var s in regions)
+            regionList.push({ id: s, name: regions[s].fallback,
+              label: s + ' \u00b7 ' + regions[s].fallback });
+        var codeList = [], profileList = [];
+        for (var c in codes) {
+          var gm = members[codes[c]] || [];
+          codeList.push({ id: c, label: c + ' \u00b7 ' + codes[c], group: codes[c],
+            members: gm.length ? memberOptions(gm) : regionList });
         }
-        for (var c in codes) codeList.push({ id: c, label: c + ' · ' + codes[c], group: codes[c] });
         for (var p in profiles) {
           var parts = [];
-          for (var g in profiles[p]) parts.push(g + '=' + regions[profiles[p][g]].fallback);
-          profileList.push({ id: p, label: p + ' · ' + parts.join(' ') });
+          for (var g in profiles[p]) {
+            var r = resolve(members[g], profiles[p][g]);
+            parts.push(g + '=' + (r || regions[profiles[p][g]].fallback));
+          }
+          profileList.push({ id: p, label: p + ' \u00b7 ' + parts.join(' ') });
         }
-        $done({ response: { status: 200, headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ ok: true, types: ['不绑定', '全局地区', '按规则', '配置档'],
+        $done({ response: { status: 200,
+          headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' },
+          body: JSON.stringify({ ok: true, types: ['\u4e0d\u7ed1\u5b9a', '\u5168\u5c40\u5730\u533a', '\u6309\u89c4\u5219', '\u914d\u7f6e\u6863'],
             regions: regionList, codes: codeList, profiles: profileList }) } });
       });
     }
@@ -202,11 +271,11 @@
       }
       if (query('set-default-group')) {
         var sg = query('set-default-group'), sv = query('value');
-        if (allGroups.indexOf(sg) < 0 || !regions[sv])
+        if (allGroups.indexOf(sg) < 0 || !/^[a-hx][0-9]*$/.test(sv))
           return reply(false, '', 'bad group/value');
         return fetchMembers([sg], function (members) {
           var r = resolve(members[sg], sv);
-          if (!r) return reply(false, '', sg + ' 里没有「' + regions[sv].keys[0] + '」地区组员，默认未保存');
+          if (!r) return reply(false, '', sg + ' 里没有标识「' + sv + '」对应的组员（现有：' + ((members[sg] || []).join('/') || '无') + '），默认未保存');
           defaults[sg] = r; defaultsStore(false, defaults);
           reply(true, $config.getSelectedPolicy('CR-OUT'), '', { groups: defaults });
         });
@@ -226,7 +295,7 @@
       });
     }
     if (query('plan')) {
-      var pplan = planFor(query('plan'));
+      var pplan = planFor(query('plan'), query('outlink'));
       if (!pplan) return reply(false, '', 'unknown label');
       var groups = {};
       for (var pg in pplan) groups[pg] = $config.getSelectedPolicy(pg) || '';
@@ -244,7 +313,7 @@
         reply(ok, $config.getSelectedPolicy('CR-OUT'), err);
       });
     }
-    var plan2 = planFor(label);
+    var plan2 = planFor(label, query('outlink'));
     if (!plan2) return reply(false, '', 'unknown label: ' + label);
     return switchPlan(plan2, function (ok, err, pre) {
       reply(ok, $config.getSelectedPolicy('CR-OUT'), err, { groups: pre });
