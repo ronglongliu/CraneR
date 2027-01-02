@@ -233,8 +233,9 @@ static void crSwitchOnly(NSString *label,NSString *why){
   if(crSwitching&&gen==crGateGen){crSwitching=NO;crGateGen++;crLog(@"补切看门狗超时 label=%@",label);crDrainPending();}
  });
  crLog(@"补切 route=%@ (%@)",label,why);
- NSString *q=[NSString stringWithFormat:@"route=%@",
-  [label stringByAddingPercentEncodingWithAllowedCharacters:NSCharacterSet.URLQueryAllowedCharacterSet]];
+ NSString *q=[NSString stringWithFormat:@"route=%@&outlink=%d",
+  [label stringByAddingPercentEncodingWithAllowedCharacters:NSCharacterSet.URLQueryAllowedCharacterSet],
+  crOutLinkSetting()?1:0];
  crBridge(q,label,^(NSDictionary *json,NSError *err,NSInteger status,NSString *berr){
   if(gen!=crGateGen)return;
   crSwitching=NO;crGateGen++;
@@ -493,8 +494,9 @@ static void crGateSwitch(NSString *app,NSString *cid,NSString *label,NSString *f
   }
  });
  crLog(@"桥接请求 route=%@",label);
- NSString *q=[NSString stringWithFormat:@"route=%@",
-  [label stringByAddingPercentEncodingWithAllowedCharacters:NSCharacterSet.URLQueryAllowedCharacterSet]];
+ NSString *q=[NSString stringWithFormat:@"route=%@&outlink=%d",
+  [label stringByAddingPercentEncodingWithAllowedCharacters:NSCharacterSet.URLQueryAllowedCharacterSet],
+  crOutLinkSetting()?1:0];
  crBridge(q,label,^(NSDictionary *json,NSError *err,NSInteger status,NSString *berr){
   if(gen!=crGateGen)return;
   crSwitching=NO;crGateGen++;
@@ -971,7 +973,7 @@ static void crMenuImage(const struct mach_header *h,intptr_t slide){
 }
 __attribute__((constructor)) static void crMenuStart(void){@autoreleasepool{
  if(![NSBundle.mainBundle.bundleIdentifier isEqual:@"com.apple.springboard"])return;
- crLog(@"ZZCraneRuleMenu dylib 已加载 0.6.3");
+ crLog(@"ZZCraneRuleMenu dylib 已加载 0.6.4");
  _dyld_register_func_for_add_image(crMenuImage);
  dispatch_async(dispatch_get_main_queue(),^{crMenuBind();});
  // CraneSB/libcrane may load after us; image-add covers most cases, these
