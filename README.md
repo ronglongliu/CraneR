@@ -63,7 +63,8 @@ hostname = cr-switch.loon
 | 格式 | 含义 |
 |---|---|
 | `a`–`h` | 只切 CR-OUT |
-| `<代号>-<字母>` | 切 CR-<规则名> 组 + CR-OUT，如 `google-a`、`openai-b` |
+| `<代号>-<字母>` | 切 CR-<规则名> 组 + CR-OUT（连带开关关时只切该组），如 `google-a`、`openai-b` |
+| `<代号>-<字母><序号>` | 该组同地区第 N 个组员，如 `ai-b2`；无地区关键词的自定义组员为 `<代号>-x<位置>` |
 | 配置档 ID | 多组联动，如 `ai_us`、`media_sg`，在脚本 profiles 里定义 |
 
 代号表：ai→CR-AI-meta-ai，twitter→CR-Twitter，appstore→CR-AppStore，openai→CR-OpenAI，tiktok→CR-TikTok，google→CR-Google，telegram→CR-Telegram，github→CR-GitHub，netflix→CR-Netflix，youtube→CR-Youtube，disney→CR-Disney，facebook→CR-Facebook，instagram→CR-Instagram，spotify→CR-Spotify，onedrive→CR-OneDrive，out→CR-OUT。
@@ -111,3 +112,11 @@ hostname = cr-switch.loon
 - 组里没有对应地区组员时桥接明确报错（组名+地区+现有组员），插件弹窗说明并 fail-closed，不再无声阻止启动。
 - 插件解析桥接错误回执并显示在弹窗里；弹窗可替换旧弹窗，不再被残留弹窗吞掉。
 - 装包前先覆盖 Loon 脚本目录的 CR-Bridge.js 并重载 Loon 配置。
+
+## 0.6.4 变更
+
+- 滚轮选项按组真实成员：`?list=1` 读全部 CR 组真实成员，`codes[].members` 是该组实际组员（如 CR-AI-meta-ai 的「日本故障转移」「美国故障转移」），`regions` 是 CR-OUT 实际组员；插件每次打开设置/滚轮都重新拉取（带防缓存参数），不复用旧缓存。0.6.3 只按 CR-OUT 成员生成地区名，某组单独换组员时滚轮看不到。
+- 绑定兼容：旧 `a`–`h` / `<代号>-<字母>` 不变；同地区多组员用 `<代号>-<字母><序号>`（如 `ai-b2`），自定义组员用 `<代号>-x<位置>`，选中后桥接精确切到该组员，CR-OUT 连带切对应地区字母。
+- 新增设置开关「连带切换 CR-OUT」（容器详情页，默认开，保持旧行为）：开时按规则绑定同时切对应 CR 组 + CR-OUT；关时只切对应 CR 组。纯地区绑定、配置档、未绑定恢复默认表、退出回退不受影响，fail-closed 不变。插件以 `&outlink=0/1` 传给桥接。
+- 各规则组默认状态与退出回退的选项同样按真实组员/CR-OUT 成员动态显示。
+- 装包前先覆盖 Loon 脚本目录的 CR-Bridge.js 并重载 Loon 配置，再装 0.6.4 deb。
